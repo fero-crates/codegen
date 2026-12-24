@@ -1,0 +1,6 @@
+/target/
+*.exe
+*.o
+*.obj
+fero.lock
+.DS_Store

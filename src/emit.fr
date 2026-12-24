@@ -1,0 +1,2297 @@
+//! Standalone SSA lowering, optimization, register allocation, native machine
+//! code emission, and AOT module/executable generation.
+//!
+//! Compiles [`crate::builder::Function`] values into a relocatable
+//! [`crate::obj::Object`] with:
+//! - Fast internal register entry (`<name>.r`) for direct intra-module calls
+//! - Stack entry (`<name>.s`)
+//! - Native C-ABI entry (`<name>`) via [`crate::target::machine::Machine::c_callback`]
+
+use std::boxed::Box;
+
+use crate::{
+    arena::{Mut, alloc_mut},
+    builder::{Function, InstKind, Signature, Target, Term, Type},
+    obj::{self, Object},
+    ssa,
+    target::{
+        abi, amd64, arm64, blocklayout,
+        machine::{self, CArg, CCallback, CRet, Cond, Label, Machine, Reg, TargetInfo},
+    },
+};
+
+/// Result of compiling a single function into object code and metadata.
+pub(crate) struct CompiledFunc {
+    pub(crate) name: String,
+    pub(crate) code: Vec<u8>,
+    pub(crate) relocs: Vec<obj::Reloc>,
+    /// Offset of `<name>.s` (stack entry).
+    pub(crate) stack_off: u64,
+    /// Offset of `<name>.r` (register entry).
+    pub(crate) reg_off: u64,
+    /// Offset of `<name>` (C ABI entry).
+    pub(crate) c_off: u64,
+}
+
+/// Static data item stored inside a module before emission.
+#[derive(Clone)]
+pub(crate) struct DataItem {
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) align: u32,
+    pub(crate) writable: bool,
+}
+
+/// Name of the dummy 8-byte zero location symbol used by `c_callback`.
+pub(crate) const DUMMY_LOC_SYM: &str = "__cg_loc";
+
+/// Creates the native `Machine` backend for `target`.
+pub(crate) fn make_machine(target: &Target) -> Result<Box<dyn Machine>, String> {
+    if target.is_arm64() {
+        Ok(arm64::new_boxed(false, target.is_macos()))
+    } else if target.is_x64() {
+        Ok(amd64::new_boxed(target.is_windows()))
+    } else {
+        Err(format!(
+            "codegen: unsupported native target {}-{}",
+            target.os(),
+            target.arch()
+        ))
+    }
+}
+
+/// Builds a C-ABI `CArg` descriptor for a scalar high-level `Type`.
+fn make_c_arg(ty: Type, off: i64) -> CArg {
+    if ty.is_float() {
+        machine::float_arg(ty == Type::F64, off)
+    } else {
+        let mut a = machine::int_arg();
+        a.size = ty.size();
+        a.align = ty.size();
+        a.off = off;
+        a
+    }
+}
+
+/// Builds a C-ABI `CRet` descriptor for a scalar high-level `Type`.
+fn make_c_ret(ty: Type) -> CRet {
+    if ty == Type::Void {
+        machine::c_ret_none()
+    } else if ty.is_float() {
+        machine::c_ret_float(ty == Type::F64)
+    } else {
+        machine::c_ret_int(ty.size())
+    }
+}
+
+// --- High-level IR -> SSA lowering -------------------------------------------
+
+struct Lowerer<'a> {
+    f: &'a Function,
+    ti: TargetInfo,
+    sf: Mut<ssa::Func>,
+    blks: Vec<Mut<ssa::Block>>,
+    /// Per block, per variable (`0` = mem, `1..` = user vars): latest SSA value.
+    defs: Vec<Vec<Option<Mut<ssa::Value>>>>,
+    /// Unresolved forward references `(placeholder, block_idx, var_idx)`.
+    fwd_refs: Vec<(Mut<ssa::Value>, usize, usize)>,
+    /// Map from `ValueId.0` to lowered `ssa::Value`.
+    vals: Vec<Option<Mut<ssa::Value>>>,
+    /// Explicit user phis `(ssa_phi, block_idx, edges)`.
+    user_phis: Vec<(Mut<ssa::Value>, usize, Vec<(usize, usize)>)>,
+    /// Initial memory value in block 0.
+    init_mem: Mut<ssa::Value>,
+    /// Variable SSA types (`0` = `T_MEM`, `1..` = user var types).
+    var_tys: Vec<ssa::Ty>,
+}
+
+fn emit_val(
+    mut sf: Mut<ssa::Func>,
+    mut b: Mut<ssa::Block>,
+    op: ssa::Op,
+    ty: ssa::Ty,
+    aux_int: i64,
+) -> Mut<ssa::Value> {
+    let v = sf.new_value(op, ty, aux_int);
+    b.add(v);
+    v
+}
+
+impl<'a> Lowerer<'a> {
+    fn lower(f: &'a Function, ti: TargetInfo) -> Result<Mut<ssa::Func>, String> {
+        let nvars = 1 + f.vars.len();
+        let mut sf = ssa::new_func_in(f.name.clone(), ssa::new_cache());
+        let mut blks: Vec<Mut<ssa::Block>> = Vec::with_capacity(f.blocks.len());
+        for _ in 0..f.blocks.len() {
+            blks.push(sf.new_block(ssa::B_PLAIN));
+        }
+        sf.entry = Some(blks[0]);
+
+        // Pass 1: wire CFG edges and validate terminators.
+        for bi in 0..f.blocks.len() {
+            let mut b = blks[bi];
+            match &f.blocks[bi].term {
+                Term::None => {
+                    return Err(format!(
+                        "codegen: function `{}` block b{} has no terminator",
+                        f.name, bi
+                    ));
+                }
+                Term::Jump(t) => {
+                    b.kind = ssa::B_PLAIN;
+                    b.add_succ(blks[t.0]);
+                }
+                Term::BrIf(_, t, e) => {
+                    b.kind = ssa::B_IF;
+                    b.add_succ(blks[t.0]);
+                    b.add_succ(blks[e.0]);
+                }
+                Term::Ret(_) => {
+                    b.kind = ssa::B_RET;
+                }
+                Term::Trap => {
+                    b.kind = ssa::B_EXIT;
+                }
+            }
+        }
+
+        let mut defs: Vec<Vec<Option<Mut<ssa::Value>>>> = Vec::with_capacity(f.blocks.len());
+        for _ in 0..f.blocks.len() {
+            let mut row: Vec<Option<Mut<ssa::Value>>> = Vec::with_capacity(nvars);
+            for _ in 0..nvars {
+                row.push(None);
+            }
+            defs.push(row);
+        }
+
+        let mut var_tys: Vec<ssa::Ty> = Vec::with_capacity(nvars);
+        var_tys.push(ssa::T_MEM);
+        for vt in f.vars.iter() {
+            var_tys.push(vt.to_ssa());
+        }
+
+        let mut vals: Vec<Option<Mut<ssa::Value>>> = Vec::with_capacity(f.val_types.len());
+        for _ in 0..f.val_types.len() {
+            vals.push(None);
+        }
+
+        let init_mem = emit_val(sf, blks[0], ssa::OP_INITMEM, ssa::T_MEM, 0);
+        defs[0][0] = Some(init_mem);
+
+        let mut lw = Lowerer {
+            f,
+            ti,
+            sf,
+            blks,
+            defs,
+            fwd_refs: Vec::new(),
+            vals,
+            user_phis: Vec::new(),
+            init_mem,
+            var_tys,
+        };
+
+        // Pass 2: pre-allocate explicit user phi nodes so cycles can reference them.
+        for bi in 0..f.blocks.len() {
+            for inst in f.blocks[bi].insts.iter() {
+                if let InstKind::Phi(edges) = &inst.kind {
+                    let pv = emit_val(lw.sf, lw.blks[bi], ssa::OP_PHI, inst.ty.to_ssa(), 0);
+                    lw.vals[inst.id.0] = Some(pv);
+                    let mut es = Vec::with_capacity(edges.len());
+                    for (pb, vv) in edges.iter() {
+                        es.push((pb.0, vv.0));
+                    }
+                    lw.user_phis.push((pv, bi, es));
+                }
+            }
+        }
+
+        // Pass 3: lower instructions in each block.
+        for bi in 0..f.blocks.len() {
+            lw.lower_block(bi)?;
+        }
+
+        // Pass 4: fill explicit user phis in `b.preds` order.
+        for i in 0..lw.user_phis.len() {
+            let (mut pv, bi, ref edges) = lw.user_phis[i];
+            let b = lw.blks[bi];
+            for pred in b.preds.iter() {
+                let mut found: Option<Mut<ssa::Value>> = None;
+                for (pb, vv) in edges.iter() {
+                    if *pb == pred.id as usize {
+                        found = lw.vals[*vv];
+                        break;
+                    }
+                }
+                match found {
+                    Some(v) => pv.add_arg(v),
+                    None => {
+                        return Err(format!(
+                            "codegen: function `{}` phi in b{} missing incoming edge from b{}",
+                            f.name, bi, pred.id
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Pass 5: resolve forward variable/memory references into phis/copies.
+        lw.resolve_fwd_refs();
+
+        let errs = ssa::check::check(lw.sf);
+        if !errs.is_empty() {
+            return Err(format!(
+                "codegen: invalid SSA for `{}`:\n{}\n{}",
+                f.name,
+                errs,
+                lw.sf.to_string()
+            ));
+        }
+
+        Ok(lw.sf)
+    }
+
+    fn read_var(&mut self, bi: usize, var: usize) -> Mut<ssa::Value> {
+        if let Some(v) = self.defs[bi][var] {
+            return v;
+        }
+        let fwd = emit_val(
+            self.sf,
+            self.blks[bi],
+            ssa::OP_FWDREF,
+            self.var_tys[var],
+            var as i64,
+        );
+        self.defs[bi][var] = Some(fwd);
+        self.fwd_refs.push((fwd, bi, var));
+        fwd
+    }
+
+    fn write_var(&mut self, bi: usize, var: usize, val: Mut<ssa::Value>) {
+        self.defs[bi][var] = Some(val);
+    }
+
+    fn val(&self, id: usize) -> Result<Mut<ssa::Value>, String> {
+        self.vals[id].ok_or_else(|| {
+            format!(
+                "codegen: function `{}` uses undefined value v{}",
+                self.f.name, id
+            )
+        })
+    }
+
+    fn lower_block(&mut self, bi: usize) -> Result<(), String> {
+        let b = self.blks[bi];
+        let ninsts = self.f.blocks[bi].insts.len();
+        for ii in 0..ninsts {
+            let inst = self.f.blocks[bi].insts[ii].clone();
+            let sty = inst.ty.to_ssa();
+            match inst.kind {
+                InstKind::Phi(_) => {
+                    // Already allocated in pass 2.
+                }
+                InstKind::Param(idx) => {
+                    // Encode parameter index as `(idx + 1) << 1` (matches SSA conventions).
+                    let v = emit_val(self.sf, b, ssa::OP_ARG, sty, ((idx + 1) as i64) << 1);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::IConst(c) | InstKind::FConst(c) => {
+                    let v = emit_val(self.sf, b, ssa::OP_CONST, sty, c);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::SymAddr(sym) => {
+                    let mut v = emit_val(self.sf, b, ssa::OP_SYMADDR, ssa::T_PTR, 0);
+                    v.aux = ssa::Aux::Str(sym);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::StackAddr(slot_idx) => {
+                    let v = emit_val(self.sf, b, ssa::OP_LOCALADDR, ssa::T_PTR, slot_idx as i64);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::DefVar(vi, val_id) => {
+                    let v = self.val(val_id.0)?;
+                    self.write_var(bi, 1 + vi, v);
+                }
+                InstKind::UseVar(vi) => {
+                    let v = self.read_var(bi, 1 + vi);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::Unary(op, a, aux_int) => {
+                    let va = self.val(a.0)?;
+                    let mut v = emit_val(self.sf, b, op, sty, aux_int);
+                    v.add_arg(va);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::Binary(op, a, c, aux_int) => {
+                    let va = self.val(a.0)?;
+                    let vc = self.val(c.0)?;
+                    let mut v = emit_val(self.sf, b, op, sty, aux_int);
+                    v.add_arg(va);
+                    v.add_arg(vc);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::Select(cond, tv, fv) => {
+                    let vc = self.val(cond.0)?;
+                    let vt = self.val(tv.0)?;
+                    let vf = self.val(fv.0)?;
+                    let mut v = emit_val(self.sf, b, ssa::OP_CONDSEL, sty, 0);
+                    v.add_arg(vc);
+                    v.add_arg(vt);
+                    v.add_arg(vf);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::PtrAdd(base, off) => {
+                    let vb = self.val(base.0)?;
+                    let vo = self.val(off.0)?;
+                    let mut v = emit_val(self.sf, b, ssa::OP_INDEXPTR, ssa::T_PTR, 1);
+                    v.add_arg(vb);
+                    v.add_arg(vo);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::Load(addr, off) => {
+                    let mut ptr = self.val(addr.0)?;
+                    if off != 0 {
+                        let mut p = emit_val(self.sf, b, ssa::OP_OFFPTR, ssa::T_PTR, off);
+                        p.add_arg(ptr);
+                        ptr = p;
+                    }
+                    let mem = self.read_var(bi, 0);
+                    let mut v = emit_val(self.sf, b, ssa::OP_LOAD, sty, 0);
+                    v.add_arg(ptr);
+                    v.add_arg(mem);
+                    self.vals[inst.id.0] = Some(v);
+                }
+                InstKind::Store(val_id, addr, off) => {
+                    let mut ptr = self.val(addr.0)?;
+                    if off != 0 {
+                        let mut p = emit_val(self.sf, b, ssa::OP_OFFPTR, ssa::T_PTR, off);
+                        p.add_arg(ptr);
+                        ptr = p;
+                    }
+                    let vv = self.val(val_id.0)?;
+                    let mem = self.read_var(bi, 0);
+                    let mut st = emit_val(self.sf, b, ssa::OP_STORE, ssa::T_MEM, 0);
+                    st.add_arg(ptr);
+                    st.add_arg(vv);
+                    st.add_arg(mem);
+                    self.write_var(bi, 0, st);
+                }
+                InstKind::AtomicLoad(addr) => {
+                    let ptr = self.val(addr.0)?;
+                    let mem = self.read_var(bi, 0);
+                    let mut op =
+                        emit_val(self.sf, b, ssa::OP_ATOMICLOAD, ssa::T_TUPLE, inst.ty.size());
+                    op.add_arg(ptr);
+                    op.add_arg(mem);
+                    let mut res = emit_val(self.sf, b, ssa::OP_SELECT, sty, 0);
+                    res.add_arg(op);
+                    self.vals[inst.id.0] = Some(res);
+                    let mut next_mem = emit_val(self.sf, b, ssa::OP_SELECT, ssa::T_MEM, 1);
+                    next_mem.add_arg(op);
+                    self.write_var(bi, 0, next_mem);
+                }
+                InstKind::AtomicStore(addr, val_id) => {
+                    let ptr = self.val(addr.0)?;
+                    let vv = self.val(val_id.0)?;
+                    let sz = self.f.val_types[val_id.0].size();
+                    let mem = self.read_var(bi, 0);
+                    let mut st = emit_val(self.sf, b, ssa::OP_ATOMICSTORE, ssa::T_MEM, sz);
+                    st.add_arg(ptr);
+                    st.add_arg(vv);
+                    st.add_arg(mem);
+                    self.write_var(bi, 0, st);
+                }
+                InstKind::AtomicAdd(addr, delta) => {
+                    let ptr = self.val(addr.0)?;
+                    let vd = self.val(delta.0)?;
+                    let mem = self.read_var(bi, 0);
+                    let mut op =
+                        emit_val(self.sf, b, ssa::OP_ATOMICADD, ssa::T_TUPLE, inst.ty.size());
+                    op.add_arg(ptr);
+                    op.add_arg(vd);
+                    op.add_arg(mem);
+                    let mut res = emit_val(self.sf, b, ssa::OP_SELECT, sty, 0);
+                    res.add_arg(op);
+                    self.vals[inst.id.0] = Some(res);
+                    let mut next_mem = emit_val(self.sf, b, ssa::OP_SELECT, ssa::T_MEM, 1);
+                    next_mem.add_arg(op);
+                    self.write_var(bi, 0, next_mem);
+                }
+                InstKind::AtomicCas(addr, expected, desired) => {
+                    let ptr = self.val(addr.0)?;
+                    let ve = self.val(expected.0)?;
+                    let vd = self.val(desired.0)?;
+                    let sz = self.f.val_types[expected.0].size();
+                    let mem = self.read_var(bi, 0);
+                    let mut op = emit_val(self.sf, b, ssa::OP_ATOMICCAS, ssa::T_TUPLE, sz);
+                    op.add_arg(ptr);
+                    op.add_arg(ve);
+                    op.add_arg(vd);
+                    op.add_arg(mem);
+                    let mut res = emit_val(self.sf, b, ssa::OP_SELECT, ssa::T_BOOL, 0);
+                    res.add_arg(op);
+                    self.vals[inst.id.0] = Some(res);
+                    let mut next_mem = emit_val(self.sf, b, ssa::OP_SELECT, ssa::T_MEM, 1);
+                    next_mem.add_arg(op);
+                    self.write_var(bi, 0, next_mem);
+                }
+                InstKind::CallDirect(callee, args) => {
+                    let mem = self.read_var(bi, 0);
+                    let mut desc = alloc_mut(abi::new_desc(abi::K_DIRECT));
+                    desc.sym = format!("{}.r", callee);
+                    desc.ret_words = if inst.ty == Type::Void { 0 } else { 1 };
+                    let call_ty = if inst.ty == Type::Void {
+                        ssa::T_MEM
+                    } else {
+                        ssa::T_TUPLE
+                    };
+                    let mut call_v = emit_val(self.sf, b, ssa::OP_CALL, call_ty, 0);
+                    for k in 0..args.len() {
+                        let av = self.val(args[k].0)?;
+                        let aty = self.f.val_types[args[k].0];
+                        desc.args
+                            .push(abi::of(abi::C_ONE, aty.to_ssa(), ssa::T_VOID));
+                        if k < self.ti.arg_regs.len() {
+                            desc.slots.push(abi::Slot {
+                                kind: abi::S_REG,
+                                reg: self.ti.arg_regs[k],
+                                off: 8 * k as i64,
+                                size: 8,
+                            });
+                        } else {
+                            desc.slots.push(abi::slot(abi::S_STACK, 8 * k as i64, 8));
+                        }
+                        call_v.add_arg(av);
+                    }
+                    call_v.add_arg(mem);
+                    call_v.aux = ssa::Aux::Call(desc);
+                    if inst.ty == Type::Void {
+                        self.write_var(bi, 0, call_v);
+                    } else {
+                        let mut res = emit_val(self.sf, b, ssa::OP_SELECT, sty, 0);
+                        res.add_arg(call_v);
+                        self.vals[inst.id.0] = Some(res);
+                        let mut next_mem = emit_val(self.sf, b, ssa::OP_SELECT, ssa::T_MEM, 1);
+                        next_mem.add_arg(call_v);
+                        self.write_var(bi, 0, next_mem);
+                    }
+                }
+                InstKind::CallExtern(callee, csig, args) => {
+                    self.lower_ccall(bi, inst.id.0, Some(callee), None, &csig, &args)?;
+                }
+                InstKind::CallIndirect(fptr, csig, args) => {
+                    let fv = self.val(fptr.0)?;
+                    self.lower_ccall(bi, inst.id.0, None, Some(fv), &csig, &args)?;
+                }
+            }
+        }
+
+        // Lower block terminator.
+        let mut b = self.blks[bi];
+        let term = self.f.blocks[bi].term.clone();
+        match &term {
+            Term::None | Term::Jump(_) => {}
+            Term::BrIf(cond, _, _) => {
+                let vc = self.val(cond.0)?;
+                b.set_control(vc);
+            }
+            Term::Ret(opt_val) => {
+                let mem = self.read_var(bi, 0);
+                let mut rv = emit_val(self.sf, b, ssa::OP_RETURN, ssa::T_MEM, 0);
+                if let Some(vid) = opt_val {
+                    let vv = self.val(vid.0)?;
+                    rv.add_arg(vv);
+                }
+                rv.add_arg(mem);
+                b.set_control(rv);
+            }
+            Term::Trap => {
+                let mem = self.read_var(bi, 0);
+                let mut tv = emit_val(self.sf, b, ssa::OP_PANIC, ssa::T_MEM, 0);
+                tv.aux = ssa::Aux::Str(String::new());
+                tv.add_arg(mem);
+                b.set_control(tv);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_ccall(
+        &mut self,
+        bi: usize,
+        out_id: usize,
+        sym: Option<String>,
+        fptr: Option<Mut<ssa::Value>>,
+        csig: &Signature,
+        args: &[crate::builder::ValueId],
+    ) -> Result<(), String> {
+        let b = self.blks[bi];
+        let mem = self.read_var(bi, 0);
+        let mut desc = alloc_mut(abi::new_desc(abi::K_C));
+        if let Some(s) = sym {
+            desc.sym = s;
+        }
+        let mut call_v = emit_val(self.sf, b, ssa::OP_CCALL, ssa::T_TUPLE, 0);
+        if let Some(fv) = fptr {
+            desc.callee = abi::of(abi::C_ONE, ssa::T_PTR, ssa::T_VOID);
+            desc.slots.push(abi::slot(abi::S_CODE, 0, 8));
+            call_v.add_arg(fv);
+        }
+        for k in 0..args.len() {
+            let av = self.val(args[k].0)?;
+            let aty = if k < csig.params.len() {
+                csig.params[k]
+            } else {
+                self.f.val_types[args[k].0]
+            };
+            let off = 8 * k as i64;
+            desc.cargs.push(make_c_arg(aty, off));
+            desc.args
+                .push(abi::of(abi::C_ONE, aty.to_ssa(), ssa::T_VOID));
+            desc.slots.push(abi::slot(abi::S_CWORD, off, 8));
+            call_v.add_arg(av);
+        }
+        desc.stage_size = 8 * args.len() as i64;
+        desc.cret = make_c_ret(csig.ret);
+        if csig.ret != Type::Void && !csig.ret.is_float() && csig.ret.size() < 8 {
+            desc.ext = csig.ret.size();
+        }
+        call_v.add_arg(mem);
+        call_v.aux = ssa::Aux::Call(desc);
+        if csig.ret != Type::Void {
+            let mut res = emit_val(self.sf, b, ssa::OP_SELECT, csig.ret.to_ssa(), 0);
+            res.add_arg(call_v);
+            self.vals[out_id] = Some(res);
+        }
+        let mut next_mem = emit_val(self.sf, b, ssa::OP_SELECT, ssa::T_MEM, 1);
+        next_mem.add_arg(call_v);
+        self.write_var(bi, 0, next_mem);
+        Ok(())
+    }
+
+    fn resolve_fwd_refs(&mut self) {
+        let mut i = 0;
+        while i < self.fwd_refs.len() {
+            let (fwd, bi, var) = self.fwd_refs[i];
+            i += 1;
+            if fwd.op != ssa::OP_FWDREF {
+                continue;
+            }
+            self.resolve_one(fwd, bi, var);
+        }
+        // Keep phis at the top of each block (as required by SSA check).
+        for bi in 0..self.blks.len() {
+            let mut b = self.blks[bi];
+            let mut phis: Vec<Mut<ssa::Value>> = Vec::new();
+            let mut rest: Vec<Mut<ssa::Value>> = Vec::new();
+            for vv in b.values.iter() {
+                if vv.op == ssa::OP_PHI {
+                    phis.push(*vv);
+                } else {
+                    rest.push(*vv);
+                }
+            }
+            if !phis.is_empty() {
+                b.values.clear();
+                for p in phis.iter() {
+                    b.values.push(*p);
+                }
+                for r in rest.iter() {
+                    b.values.push(*r);
+                }
+            }
+        }
+    }
+
+    fn resolve_one(&mut self, mut fwd: Mut<ssa::Value>, bi: usize, var: usize) {
+        let b = self.blks[bi];
+        if b.preds.is_empty() {
+            if var == 0 {
+                fwd.op = ssa::OP_COPY;
+                fwd.add_arg(self.init_mem);
+            } else {
+                fwd.op = ssa::OP_CONST;
+                fwd.aux_int = 0;
+            }
+            return;
+        }
+        if b.preds.len() == 1 {
+            fwd.op = ssa::OP_COPY;
+            let p = b.preds[0].id as usize;
+            let v = self.lookup_var(p, var);
+            fwd.add_arg(v);
+            return;
+        }
+        // Turn into OP_PHI BEFORE recursing into predecessors to break cycles.
+        fwd.op = ssa::OP_PHI;
+        let np = b.preds.len();
+        let mut pred_ids: Vec<usize> = Vec::with_capacity(np);
+        for k in 0..np {
+            pred_ids.push(b.preds[k].id as usize);
+        }
+        for k in 0..np {
+            let v = self.lookup_var(pred_ids[k], var);
+            fwd.add_arg(v);
+        }
+    }
+
+    fn lookup_var(&mut self, bi: usize, var: usize) -> Mut<ssa::Value> {
+        if let Some(v) = self.defs[bi][var] {
+            if v.op == ssa::OP_FWDREF {
+                let true_bi = v.block.map_or(bi, |blk| blk.id as usize);
+                let true_var = v.aux_int as usize;
+                self.resolve_one(v, true_bi, true_var);
+            }
+            return v;
+        }
+        let b = self.blks[bi];
+        if b.preds.is_empty() {
+            if var == 0 {
+                return self.init_mem;
+            }
+            let z = emit_val(self.sf, self.blks[0], ssa::OP_CONST, self.var_tys[var], 0);
+            self.defs[bi][var] = Some(z);
+            return z;
+        }
+        if b.preds.len() == 1 {
+            let p = b.preds[0].id as usize;
+            let v = self.lookup_var(p, var);
+            self.defs[bi][var] = Some(v);
+            return v;
+        }
+        let mut phi = emit_val(self.sf, b, ssa::OP_PHI, self.var_tys[var], 0);
+        self.defs[bi][var] = Some(phi);
+        let np = b.preds.len();
+        let mut pred_ids: Vec<usize> = Vec::with_capacity(np);
+        for k in 0..np {
+            pred_ids.push(b.preds[k].id as usize);
+        }
+        for k in 0..np {
+            let v = self.lookup_var(pred_ids[k], var);
+            phi.add_arg(v);
+        }
+        phi
+    }
+}
+
+// --- Native SSA machine code emitter -----------------------------------------
+
+#[derive(Clone)]
+struct Loc {
+    /// `0` = register, `1` = spill slot, `2` = rematerialized constant/addr.
+    kind: u8,
+    fp: bool,
+    f64: bool,
+    reg: Reg,
+    off: i64,
+    val: Option<Mut<ssa::Value>>,
+}
+
+fn same_loc(a: &Loc, b: &Loc) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == 0 {
+        a.reg == b.reg && a.fp == b.fp
+    } else if a.kind == 1 {
+        a.off == b.off
+    } else {
+        false
+    }
+}
+
+fn invert_cond(c: Cond) -> Cond {
+    match c {
+        machine::EQ => machine::NE,
+        machine::NE => machine::EQ,
+        machine::LT => machine::GE,
+        machine::GE => machine::LT,
+        machine::LE => machine::GT,
+        machine::GT => machine::LE,
+        machine::LTU => machine::GEU,
+        machine::GEU => machine::LTU,
+        machine::LEU => machine::GTU,
+        _ => machine::LEU,
+    }
+}
+
+fn round_up(x: i64, align: i64) -> i64 {
+    if align <= 1 {
+        return x;
+    }
+    (x + align - 1) / align * align
+}
+
+const SLOT_RET_OFF: i64 = -16;
+
+struct Emitter<'a> {
+    f: &'a Function,
+    sf: Mut<ssa::Func>,
+    al: Mut<ssa::regalloc::Alloc>,
+    fused: Vec<bool>,
+    m: Box<dyn Machine>,
+    ti: TargetInfo,
+    saved: Vec<(Reg, i64)>,
+    slot_offs: Vec<i64>,
+    spill_base: i64,
+    frame_size: i64,
+    has_stack_params: bool,
+    fast_ret: bool,
+}
+
+impl<'a> Emitter<'a> {
+    fn compile(f: &'a Function, target: &Target) -> Result<CompiledFunc, String> {
+        let m = make_machine(target)?;
+        let ti = m.info();
+        let sf = Lowerer::lower(f, ti.clone())?;
+
+        if f.optimize {
+            ssa::opt::shortcircuit(sf);
+            ssa::opt::fold(sf, true);
+            let d = ssa::dom::dominators(sf);
+            ssa::opt::cse(sf, d);
+            ssa::opt::prove(sf, d);
+            ssa::opt::licm(sf);
+            ssa::opt::fold(sf, true);
+            let d2 = ssa::dom::dominators(sf);
+            ssa::opt::cse(sf, d2);
+            ssa::opt::prove(sf, d2);
+            ssa::opt::fuse(sf);
+            if ssa::unroll::unroll(sf, true) {
+                let d3 = ssa::dom::dominators(sf);
+                ssa::opt::cse(sf, d3);
+            }
+            ssa::opt::mem_forward(sf);
+            ssa::opt::if_convert(sf);
+        }
+
+        ssa::prep::split_critical(sf);
+        ssa::prep::fold_offsets(sf);
+        if ti.arch == "arm64" {
+            ssa::prep::fuse_shifts(sf);
+        }
+        ssa::deadcode(sf);
+        let mut fused = ssa::prep::fuse_compares(sf);
+
+
+        let mut callee = machine::reg_range(machine::S0, ti.num_saved);
+        callee.push(machine::GREG);
+        let mut arg_regs: Vec<(u32, u8)> = Vec::new();
+        if let Some(entry) = sf.entry {
+            for vv in entry.values.iter() {
+                let v = *vv;
+                if v.op == ssa::OP_ARG {
+                    let idx = ((v.aux_int >> 1) - 1) as usize;
+                    if idx < ti.arg_regs.len() {
+                        arg_regs.push((v.id, ti.arg_regs[idx]));
+                    }
+                }
+            }
+        }
+        let cfg = ssa::regalloc::Config {
+            caller: ti.alloc_caller.clone(),
+            callee,
+            fregs: machine::reg_range(machine::FA1, ti.num_fregs),
+            reuse_first: ti.reuse_first,
+            arg_regs,
+        };
+        let al = ssa::regalloc::empty();
+        ssa::greedy::allocate(sf, &cfg, &fused, al);
+        ssa::stacklive::share_slots(sf, al);
+        while fused.len() < sf.values.len() {
+            fused.push(false);
+        }
+
+        let has_stack_params = f.sig.params.len() > ti.arg_regs.len();
+        let fast_ret = f.sig.ret != Type::Void && !has_stack_params;
+
+        let mut em = Emitter {
+            f,
+            sf,
+            al,
+            fused,
+            m,
+            ti,
+            saved: Vec::new(),
+            slot_offs: Vec::new(),
+            spill_base: 0,
+            frame_size: 0,
+            has_stack_params,
+            fast_ret,
+        };
+        em.plan_frame();
+
+        let (code, stack_off, reg_off, c_off) = em.emit_with_retry()?;
+        Ok(CompiledFunc {
+            name: f.name.clone(),
+            code: code.code,
+            relocs: code.relocs,
+            stack_off,
+            reg_off,
+            c_off,
+        })
+    }
+
+    fn plan_frame(&mut self) {
+        // Reserve fixed header slots below FP (16 bytes for SLOT_RET if needed).
+        let mut used: i64 = 16;
+
+        // Callee-saved registers used by register allocator.
+        let mut used_saved: Vec<bool> = Vec::new();
+        used_saved.resize(64, false);
+        for r in self.al.reg.iter() {
+            if *r >= 0 {
+                let ru = *r as Reg;
+                if ru >= machine::S0 && ru <= machine::GREG {
+                    used_saved[ru as usize] = true;
+                }
+            }
+        }
+        for r in machine::S0..=machine::GREG {
+            if used_saved[r as usize] {
+                used += 8;
+                self.saved.push((r, -used));
+            }
+        }
+
+        // User stack slots.
+        for sl in self.f.slots.iter() {
+            let align = if sl.align > 16 { 16 } else { sl.align };
+            used = round_up(used + sl.size, align);
+            self.slot_offs.push(-used);
+        }
+
+        // SSA spill slots (8 bytes each).
+        let nslots = self.al.slot_ptr.len() as i64;
+        if nslots > 0 {
+            used = round_up(used, 8);
+            self.spill_base = -(used + 8 * nslots);
+            used += 8 * nslots;
+        }
+
+        // Outgoing argument area for direct calls & C calls.
+        let mut out_bytes: i64 = 0;
+        for b in self.sf.blocks.iter() {
+            for vv in b.values.iter() {
+                if vv.op == ssa::OP_CALL || vv.op == ssa::OP_CCALL {
+                    if let ssa::Aux::Call(d) = &vv.aux {
+                        if d.kind == abi::K_C {
+                            if d.stage_size > out_bytes {
+                                out_bytes = d.stage_size;
+                            }
+                        } else {
+                            let need = 8 * d.args.len() as i64;
+                            if need > out_bytes {
+                                out_bytes = need;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.frame_size = round_up(used + out_bytes, 16);
+    }
+
+    fn emit_with_retry(&mut self) -> Result<(machine::Code, u64, u64, u64), String> {
+        let mut long_br = false;
+        loop {
+            self.m.begin();
+            self.m.long_branches(long_br);
+            let (stack_off, reg_off, c_off) = self.emit_once();
+            if !long_br && !self.m.branches_fit() {
+                long_br = true;
+                continue;
+            }
+            let code = self.m.finish();
+            if !code.err.is_empty() {
+                return Err(format!("codegen: {}: {}", self.f.name, code.err));
+            }
+            return Ok((code, stack_off, reg_off, c_off));
+        }
+    }
+
+    fn emit_once(&mut self) -> (u64, u64, u64) {
+        // 1. Stack entry `<name>.s` -> loads arg_regs from stack, calls/falls into `<name>.r`.
+        let stack_off = self.m.entry_point() as u64;
+        let nreg = self.ti.arg_regs.len();
+        let nparam = self.f.sig.params.len();
+        let mut k = 0usize;
+        while k < nparam && k < nreg {
+            let off = 16 + 8 * k as i64 + self.ti.entry_sp;
+            self.m.load(8, self.ti.arg_regs[k], machine::SP, off);
+            k += 1;
+        }
+        if self.fast_ret {
+            let reg_lbl = self.m.new_label();
+            let sz = self.f.sig.ret.size();
+            self.m.ret_trampoline(reg_lbl, 1, sz, 0);
+            self.m.bind(reg_lbl);
+        }
+
+        // 2. Register entry `<name>.r`.
+        let reg_off = self.m.entry_point() as u64;
+        let bl = blocklayout::layout(self.sf, self.al);
+        let nb = self.sf.blocks.len();
+        let mut lbls: Vec<Label> = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            lbls.push(self.m.new_label());
+        }
+
+        self.m
+            .prologue_saved(self.frame_size, self.saved.as_slice());
+        if self.has_stack_params && self.f.sig.ret != Type::Void {
+            self.m.store(8, machine::RET, machine::FP, SLOT_RET_OFF);
+        }
+
+        for oi in 0..bl.order.len() {
+            let bi = bl.order[oi];
+            let b = self.sf.blocks[bi];
+            self.m.bind(lbls[bi]);
+            if oi == 0 {
+                self.emit_entry_args(b);
+            }
+            for vv in b.values.iter() {
+                let v = *vv;
+                if self.fused[v.id as usize] {
+                    continue;
+                }
+                self.emit_value(v);
+            }
+            let next_bi = if oi + 1 < bl.order.len() {
+                bl.order[oi + 1] as i64
+            } else {
+                -1
+            };
+            self.emit_term(b, next_bi, &bl.to, &lbls);
+        }
+
+        // 3. C-ABI entry `<name>` via `Machine::c_callback`.
+        let c_off = self.m.entry_point() as u64;
+        let mut cargs: Vec<CArg> = Vec::with_capacity(nparam);
+        for i in 0..nparam {
+            cargs.push(make_c_arg(self.f.sig.params[i], 8 * i as i64));
+        }
+        let cb = CCallback {
+            sym: format!("{}.s", self.f.name),
+            loc: DUMMY_LOC_SYM.to_string(),
+            args: cargs,
+            cret: make_c_ret(self.f.sig.ret),
+            fero_args_size: 8 * nparam as i64,
+        };
+        self.m.c_callback(&cb);
+
+        (stack_off, reg_off, c_off)
+    }
+
+    fn spill_off(&self, slot: i32) -> i64 {
+        self.spill_base + 8 * slot as i64
+    }
+
+    fn loc_of(&self, v: Mut<ssa::Value>) -> Loc {
+        let id = v.id as usize;
+        let fp = ssa::is_float(v.ty);
+        let f64 = v.ty == ssa::T_F64;
+        if self.al.reg[id] >= 0 {
+            return Loc {
+                kind: 0,
+                fp,
+                f64,
+                reg: self.al.reg[id] as Reg,
+                off: 0,
+                val: None,
+            };
+        }
+        if self.al.slot[id] >= 0 {
+            return Loc {
+                kind: 1,
+                fp,
+                f64,
+                reg: 0,
+                off: self.spill_off(self.al.slot[id]),
+                val: None,
+            };
+        }
+        Loc {
+            kind: 2,
+            fp,
+            f64,
+            reg: 0,
+            off: 0,
+            val: Some(v),
+        }
+    }
+
+    fn val_in(&mut self, v: Mut<ssa::Value>, scratch: Reg) -> Reg {
+        let id = v.id as usize;
+        if self.al.reg[id] >= 0 {
+            return self.al.reg[id] as Reg;
+        }
+        let fp = ssa::is_float(v.ty);
+        let r = if fp && scratch < machine::F0 {
+            machine::F0
+        } else {
+            scratch
+        };
+        if self.al.slot[id] >= 0 {
+            let off = self.spill_off(self.al.slot[id]);
+            if fp {
+                self.m.fload(ssa::ty_size(v.ty), r, machine::FP, off);
+            } else {
+                self.m.load(8, r, machine::FP, off);
+            }
+            return r;
+        }
+        self.remat(v, r);
+        r
+    }
+
+    fn val_into(&mut self, v: Mut<ssa::Value>, dst: Reg) {
+        let r = self.val_in(v, dst);
+        if r != dst {
+            if ssa::is_float(v.ty) {
+                self.m.fmov(dst, r);
+            } else {
+                self.m.mov(dst, r);
+            }
+        }
+    }
+
+    fn dst_reg(&self, v: Mut<ssa::Value>, scratch: Reg) -> Reg {
+        let r = self.al.reg[v.id as usize];
+        if r >= 0 {
+            return r as Reg;
+        }
+        if ssa::is_float(v.ty) && scratch < machine::F0 {
+            return machine::F0;
+        }
+        scratch
+    }
+
+    fn store_out(&mut self, v: Mut<ssa::Value>, r: Reg) {
+        let id = v.id as usize;
+        if self.al.reg[id] >= 0 {
+            return;
+        }
+        if self.al.slot[id] >= 0 {
+            let off = self.spill_off(self.al.slot[id]);
+            if ssa::is_float(v.ty) {
+                self.m.fstore(ssa::ty_size(v.ty), r, machine::FP, off);
+            } else {
+                self.m.store(8, r, machine::FP, off);
+            }
+        }
+    }
+
+    fn remat(&mut self, v: Mut<ssa::Value>, r: Reg) {
+        match v.op {
+            ssa::OP_CONST => {
+                if ssa::is_float(v.ty) {
+                    self.m.mov_imm(machine::T1, v.aux_int);
+                    self.m.fmov_to(r, machine::T1, v.ty == ssa::T_F64);
+                } else {
+                    self.m.mov_imm(r, v.aux_int);
+                }
+            }
+            ssa::OP_LOCALADDR => {
+                self.m
+                    .addr_of(r, machine::FP, self.slot_offs[v.aux_int as usize]);
+            }
+            ssa::OP_SYMADDR => {
+                if let ssa::Aux::Str(s) = &v.aux {
+                    self.m.adr_sym(r, s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_loc(&mut self, dst: &Loc, src: &Loc) {
+        if same_loc(dst, src) {
+            return;
+        }
+        if dst.kind == 0 && src.kind == 0 {
+            if dst.fp && src.fp {
+                self.m.fmov(dst.reg, src.reg);
+            } else if dst.fp && !src.fp {
+                self.m.fmov_to(dst.reg, src.reg, dst.f64);
+            } else if !dst.fp && src.fp {
+                self.m.fmov_from(dst.reg, src.reg, src.f64);
+            } else {
+                self.m.mov(dst.reg, src.reg);
+            }
+            return;
+        }
+        if dst.kind == 0 && src.kind == 1 {
+            if dst.fp {
+                self.m
+                    .fload(if dst.f64 { 8 } else { 4 }, dst.reg, machine::FP, src.off);
+            } else {
+                self.m.load(8, dst.reg, machine::FP, src.off);
+            }
+            return;
+        }
+        if dst.kind == 0 && src.kind == 2 {
+            if let Some(v) = src.val {
+                if dst.fp && !ssa::is_float(v.ty) {
+                    self.remat(v, machine::T1);
+                    self.m.fmov_to(dst.reg, machine::T1, dst.f64);
+                } else if !dst.fp && ssa::is_float(v.ty) {
+                    self.remat(v, machine::F0);
+                    self.m.fmov_from(dst.reg, machine::F0, v.ty == ssa::T_F64);
+                } else {
+                    self.remat(v, dst.reg);
+                }
+            }
+            return;
+        }
+        if dst.kind == 1 && src.kind == 0 {
+            if src.fp {
+                self.m
+                    .fstore(if src.f64 { 8 } else { 4 }, src.reg, machine::FP, dst.off);
+            } else {
+                self.m.store(8, src.reg, machine::FP, dst.off);
+            }
+            return;
+        }
+        // Slot <- Slot or Slot <- Remat via scratch register.
+        let sc = if dst.fp {
+            Loc {
+                kind: 0,
+                fp: true,
+                f64: dst.f64,
+                reg: machine::F0,
+                off: 0,
+                val: None,
+            }
+        } else {
+            Loc {
+                kind: 0,
+                fp: false,
+                f64: false,
+                reg: machine::V1,
+                off: 0,
+                val: None,
+            }
+        };
+        self.move_loc(&sc, src);
+        self.move_loc(dst, &sc);
+    }
+
+    fn parallel_copy(&mut self, dsts: &mut [Loc], srcs: &mut [Loc]) {
+        let n = dsts.len();
+        let mut done: Vec<bool> = Vec::with_capacity(n);
+        for i in 0..n {
+            done.push(same_loc(&dsts[i], &srcs[i]));
+        }
+        loop {
+            let mut progressed = false;
+            for i in 0..n {
+                if done[i] {
+                    continue;
+                }
+                let mut blocked = false;
+                for j in 0..n {
+                    if !done[j] && same_loc(&dsts[i], &srcs[j]) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if !blocked {
+                    self.move_loc(&dsts[i], &srcs[i]);
+                    done[i] = true;
+                    progressed = true;
+                }
+            }
+            if progressed {
+                continue;
+            }
+            let mut cyc = n;
+            for i in 0..n {
+                if !done[i] {
+                    cyc = i;
+                    break;
+                }
+            }
+            if cyc == n {
+                break;
+            }
+            let tmp = if srcs[cyc].fp {
+                Loc {
+                    kind: 0,
+                    fp: true,
+                    f64: srcs[cyc].f64,
+                    reg: machine::F1,
+                    off: 0,
+                    val: None,
+                }
+            } else {
+                Loc {
+                    kind: 0,
+                    fp: false,
+                    f64: false,
+                    reg: machine::T1,
+                    off: 0,
+                    val: None,
+                }
+            };
+            let saved_src = srcs[cyc].clone();
+            self.move_loc(&tmp, &saved_src);
+            for j in 0..n {
+                if !done[j] && same_loc(&srcs[j], &saved_src) {
+                    srcs[j] = tmp.clone();
+                }
+            }
+        }
+    }
+
+    fn emit_entry_args(&mut self, b: Mut<ssa::Block>) {
+        let mut ds: Vec<Loc> = Vec::new();
+        let mut ss: Vec<Loc> = Vec::new();
+        let nreg = self.ti.arg_regs.len();
+        for vv in b.values.iter() {
+            let v = *vv;
+            if v.op != ssa::OP_ARG {
+                continue;
+            }
+            let idx = ((v.aux_int >> 1) - 1) as usize;
+            if idx >= nreg {
+                continue;
+            }
+            let d = self.loc_of(v);
+            if d.kind == 2 {
+                continue;
+            }
+            let src = Loc {
+                kind: 0,
+                fp: false,
+                f64: false,
+                reg: self.ti.arg_regs[idx],
+                off: 0,
+                val: None,
+            };
+            if same_loc(&d, &src) {
+                continue;
+            }
+            ds.push(d);
+            ss.push(src);
+        }
+        self.parallel_copy(ds.as_mut_slice(), ss.as_mut_slice());
+    }
+
+    fn emit_edge_moves(&mut self, from_bi: usize) {
+        let ms = &self.al.edge_moves[from_bi];
+        if ms.is_empty() {
+            return;
+        }
+        let mut ds: Vec<Loc> = Vec::with_capacity(ms.len());
+        let mut ss: Vec<Loc> = Vec::with_capacity(ms.len());
+        for mv in ms.iter() {
+            let v = self.sf.values[mv.val as usize];
+            let fp = ssa::is_float(v.ty);
+            let f64 = v.ty == ssa::T_F64;
+            let src = if mv.src_reg >= 0 {
+                Loc {
+                    kind: 0,
+                    fp,
+                    f64,
+                    reg: mv.src_reg as Reg,
+                    off: 0,
+                    val: None,
+                }
+            } else if mv.src_slot >= 0 {
+                Loc {
+                    kind: 1,
+                    fp,
+                    f64,
+                    reg: 0,
+                    off: self.spill_off(mv.src_slot),
+                    val: None,
+                }
+            } else {
+                Loc {
+                    kind: 2,
+                    fp,
+                    f64,
+                    reg: 0,
+                    off: 0,
+                    val: Some(v),
+                }
+            };
+            let dst = if mv.dst_reg >= 0 {
+                Loc {
+                    kind: 0,
+                    fp,
+                    f64,
+                    reg: mv.dst_reg as Reg,
+                    off: 0,
+                    val: None,
+                }
+            } else {
+                Loc {
+                    kind: 1,
+                    fp,
+                    f64,
+                    reg: 0,
+                    off: self.spill_off(mv.dst_slot),
+                    val: None,
+                }
+            };
+            ds.push(dst);
+            ss.push(src);
+        }
+        self.parallel_copy(ds.as_mut_slice(), ss.as_mut_slice());
+    }
+
+    fn emit_addr(&mut self, a: Mut<ssa::Value>, off: i64, scratch: Reg) -> (Reg, i64) {
+        if self.al.reg[a.id as usize] < 0
+            && self.al.slot[a.id as usize] < 0
+            && a.op == ssa::OP_LOCALADDR
+        {
+            return (machine::FP, self.slot_offs[a.aux_int as usize] + off);
+        }
+        (self.val_in(a, scratch), off)
+    }
+
+    fn emit_value(&mut self, v: Mut<ssa::Value>) {
+        match v.op {
+            ssa::OP_INITMEM | ssa::OP_PHI | ssa::OP_SELECT => {}
+            ssa::OP_ARG => {
+                let idx = ((v.aux_int >> 1) - 1) as usize;
+                if idx < self.ti.arg_regs.len() {
+                    return;
+                }
+                let d = self.dst_reg(v, machine::V1);
+                let off = 16 + 8 * idx as i64;
+                if ssa::is_float(v.ty) {
+                    self.m.fload(ssa::ty_size(v.ty), d, machine::FP, off);
+                } else {
+                    self.m.load(8, d, machine::FP, off);
+                }
+                self.store_out(v, d);
+            }
+            ssa::OP_CONST | ssa::OP_LOCALADDR | ssa::OP_SYMADDR => {
+                if self.al.reg[v.id as usize] < 0 && self.al.slot[v.id as usize] < 0 {
+                    return;
+                }
+                let d = self.dst_reg(v, machine::V1);
+                self.remat(v, d);
+                self.store_out(v, d);
+            }
+            ssa::OP_COPY | ssa::OP_RETYPE => {
+                let d = self.loc_of(v);
+                if d.kind == 2 {
+                    return;
+                }
+                let s = self.loc_of(v.args[0]);
+                self.move_loc(&d, &s);
+            }
+            ssa::OP_STOREREG => {
+                let off = self.spill_off(self.al.slot[v.id as usize]);
+                let a = v.args[0];
+                if ssa::is_float(a.ty) {
+                    let r = self.val_in(a, machine::F0);
+                    self.m.fstore(ssa::ty_size(a.ty), r, machine::FP, off);
+                } else {
+                    let r = self.val_in(a, machine::V1);
+                    self.m.store(8, r, machine::FP, off);
+                }
+            }
+            ssa::OP_LOADREG => {
+                let d = self.dst_reg(v, machine::V1);
+                let src_slot = self.al.slot[v.args[0].id as usize];
+                let off = self.spill_off(src_slot);
+                if ssa::is_float(v.ty) {
+                    self.m.fload(ssa::ty_size(v.ty), d, machine::FP, off);
+                } else {
+                    self.m.load(8, d, machine::FP, off);
+                }
+                self.store_out(v, d);
+            }
+            ssa::OP_OFFPTR => {
+                let a = self.val_in(v.args[0], machine::BASE);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.addr_of(d, a, v.aux_int);
+                self.store_out(v, d);
+            }
+            ssa::OP_INDEXPTR => {
+                let base = self.val_in(v.args[0], machine::BASE);
+                let idx = self.val_in(v.args[1], machine::I1);
+                let d = self.dst_reg(v, machine::V1);
+                let scale = v.aux_int;
+                if scale == 1 {
+                    self.m.arith(machine::ADD, d, base, idx);
+                } else if scale == 2 || scale == 4 || scale == 8 {
+                    let sh = if scale == 2 {
+                        1
+                    } else if scale == 4 {
+                        2
+                    } else {
+                        3
+                    };
+                    self.m.add_scaled(d, base, idx, sh);
+                } else {
+                    self.m.mov_imm(machine::T1, scale);
+                    self.m.mul_add(d, idx, machine::T1, base);
+                }
+                self.store_out(v, d);
+            }
+            ssa::OP_ADD
+            | ssa::OP_SUB
+            | ssa::OP_MUL
+            | ssa::OP_DIV
+            | ssa::OP_REM
+            | ssa::OP_AND
+            | ssa::OP_OR
+            | ssa::OP_XOR
+            | ssa::OP_SHL
+            | ssa::OP_SHR => {
+                self.emit_int_bin(v);
+            }
+            ssa::OP_SHOP => {
+                let a = self.val_in(v.args[0], machine::I1);
+                let b = self.val_in(v.args[1], machine::I2);
+                let d = self.dst_reg(v, machine::V1);
+                let op = v.aux_int & 0xf;
+                let sh = (v.aux_int >> 4) & 3;
+                let amt = (v.aux_int >> 8) & 63;
+                self.m.arith_shifted(op, sh, amt, d, a, b);
+                self.store_out(v, d);
+            }
+            ssa::OP_NEG => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.neg(d, a);
+                self.mask_narrow(d, v.ty);
+                self.store_out(v, d);
+            }
+            ssa::OP_NOT => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                if v.ty == ssa::T_BOOL {
+                    if self.m.can_logic_imm(1) {
+                        self.m.logic_imm(machine::XOR, d, a, 1);
+                    } else {
+                        self.m.mov_imm(machine::T1, 1);
+                        self.m.arith(machine::XOR, d, a, machine::T1);
+                    }
+                } else {
+                    self.m.not(d, a);
+                    self.mask_narrow(d, v.ty);
+                }
+                self.store_out(v, d);
+            }
+            ssa::OP_CTZ => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.ctz64(d, a);
+                self.store_out(v, d);
+            }
+            ssa::OP_CLZ => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.clz64(d, a);
+                self.store_out(v, d);
+            }
+            ssa::OP_BSWAP => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.bswap64(d, a);
+                self.store_out(v, d);
+            }
+            ssa::OP_ROTL => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.rotl_imm(d, a, v.aux_int);
+                self.store_out(v, d);
+            }
+            ssa::OP_FADD | ssa::OP_FSUB | ssa::OP_FMUL | ssa::OP_FDIV => {
+                let a = self.val_in(v.args[0], machine::F0);
+                let b = self.val_in(v.args[1], machine::F1);
+                let d = self.dst_reg(v, machine::F0);
+                let f64 = v.ty == ssa::T_F64;
+                let mop = match v.op {
+                    ssa::OP_FADD => machine::ADD,
+                    ssa::OP_FSUB => machine::SUB,
+                    ssa::OP_FMUL => machine::MUL,
+                    _ => machine::FDIV,
+                };
+                self.m.farith(mop, d, a, b, f64);
+                self.store_out(v, d);
+            }
+            ssa::OP_FNEG => {
+                let a = self.val_in(v.args[0], machine::F0);
+                let d = self.dst_reg(v, machine::F0);
+                self.m.fneg(d, a, v.ty == ssa::T_F64);
+                self.store_out(v, d);
+            }
+            ssa::OP_FSQRT => {
+                let a = self.val_in(v.args[0], machine::F0);
+                let d = self.dst_reg(v, machine::F0);
+                self.m.fsqrt(d, a, v.ty == ssa::T_F64);
+                self.store_out(v, d);
+            }
+            ssa::OP_SEXT => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                let sz = if v.aux_int > 0 {
+                    v.aux_int
+                } else {
+                    ssa::ty_size(v.args[0].ty)
+                };
+                self.m.sign_ext(d, a, sz);
+                self.mask_narrow(d, v.ty);
+                self.store_out(v, d);
+            }
+            ssa::OP_ZEXT => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                let sz = if v.aux_int > 0 {
+                    v.aux_int
+                } else {
+                    ssa::ty_size(v.args[0].ty)
+                };
+                self.m.zero_ext(d, a, sz);
+                self.store_out(v, d);
+            }
+            ssa::OP_TRUNC => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::V1);
+                let sz = ssa::ty_size(v.ty);
+                if sz < 8 {
+                    self.m.zero_ext(d, a, sz);
+                } else if d != a {
+                    self.m.mov(d, a);
+                }
+                self.store_out(v, d);
+            }
+            ssa::OP_ITOF => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::F0);
+                let signed = (v.aux_int & 256) != 0;
+                let src_sz = v.aux_int & 0xff;
+                let src = if signed && src_sz > 0 && src_sz < 8 {
+                    self.m.sign_ext(machine::T1, a, src_sz);
+                    machine::T1
+                } else if !signed && src_sz > 0 && src_sz < 8 {
+                    self.m.zero_ext(machine::T1, a, src_sz);
+                    machine::T1
+                } else {
+                    a
+                };
+                self.m.int_to_float(d, src, signed, v.ty == ssa::T_F64);
+                self.store_out(v, d);
+            }
+            ssa::OP_FTOI => {
+                let a = self.val_in(v.args[0], machine::F0);
+                let d = self.dst_reg(v, machine::V1);
+                let signed = (v.aux_int & 256) != 0;
+                let src_f64 = (v.aux_int & 0xff) == 8 || v.args[0].ty == ssa::T_F64;
+                self.m.float_to_int(d, a, signed, src_f64);
+                self.mask_narrow(d, v.ty);
+                self.store_out(v, d);
+            }
+            ssa::OP_FCONV => {
+                let a = self.val_in(v.args[0], machine::F0);
+                let d = self.dst_reg(v, machine::F0);
+                self.m.float_conv(d, a, v.ty == ssa::T_F64);
+                self.store_out(v, d);
+            }
+            ssa::OP_FBITS => {
+                let a = self.val_in(v.args[0], machine::F0);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.fmov_from(d, a, v.args[0].ty == ssa::T_F64);
+                self.store_out(v, d);
+            }
+            ssa::OP_FFROMBITS => {
+                let a = self.val_in(v.args[0], machine::V1);
+                let d = self.dst_reg(v, machine::F0);
+                self.m.fmov_to(d, a, v.ty == ssa::T_F64);
+                self.store_out(v, d);
+            }
+            ssa::OP_EQ | ssa::OP_NE | ssa::OP_LT | ssa::OP_LE => {
+                let cond = self.emit_int_cmp(v);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.set_cond(d, cond);
+                self.store_out(v, d);
+            }
+            ssa::OP_FEQ | ssa::OP_FNE | ssa::OP_FLT | ssa::OP_FLE => {
+                let a = self.val_in(v.args[0], machine::F0);
+                let b = self.val_in(v.args[1], machine::F1);
+                let d = self.dst_reg(v, machine::V1);
+                let f64 = v.args[0].ty == ssa::T_F64;
+                let c = match v.op {
+                    ssa::OP_FEQ => machine::EQ,
+                    ssa::OP_FNE => machine::NE,
+                    ssa::OP_FLT => machine::LT,
+                    _ => machine::LE,
+                };
+                self.m.fcompare(d, c, a, b, f64);
+                self.store_out(v, d);
+            }
+            ssa::OP_CONDSEL => {
+                let cond = self.val_in(v.args[0], machine::I1);
+                let tv = self.val_in(v.args[1], machine::V1);
+                let fv = self.val_in(v.args[2], machine::V2);
+                let d = self.dst_reg(v, machine::V1);
+                if ssa::is_float(v.ty) {
+                    let lbl_else = self.m.new_label();
+                    let lbl_done = self.m.new_label();
+                    self.m.branch_zero(cond, lbl_else);
+                    if d != tv {
+                        self.m.fmov(d, tv);
+                    }
+                    self.m.jump(lbl_done);
+                    self.m.bind(lbl_else);
+                    if d != fv {
+                        self.m.fmov(d, fv);
+                    }
+                    self.m.bind(lbl_done);
+                } else {
+                    self.m.cmp_imm(cond, 0);
+                    self.m.select_reg(d, tv, fv, machine::NE);
+                }
+                self.store_out(v, d);
+            }
+            ssa::OP_LOAD => {
+                let (base, off) = self.emit_addr(v.args[0], v.aux_int, machine::BASE);
+                let d = self.dst_reg(v, machine::V1);
+                let sz = ssa::ty_size(v.ty);
+                if ssa::is_float(v.ty) {
+                    self.m.fload(sz, d, base, off);
+                } else {
+                    self.m.load(sz, d, base, off);
+                }
+                self.store_out(v, d);
+            }
+            ssa::OP_STORE => {
+                let (base, off) = self.emit_addr(v.args[0], v.aux_int, machine::BASE);
+                let val = v.args[1];
+                let sz = ssa::ty_size(val.ty);
+                if ssa::is_float(val.ty) {
+                    let r = self.val_in(val, machine::F0);
+                    self.m.fstore(sz, r, base, off);
+                } else {
+                    let r = self.val_in(val, machine::V1);
+                    self.m.store(sz, r, base, off);
+                }
+            }
+            ssa::OP_ATOMICLOAD => {
+                let addr = self.val_in(v.args[0], machine::BASE);
+                let sz = if v.aux_int > 0 { v.aux_int } else { 8 };
+                self.m.atomic_load(sz, machine::V1, addr);
+                self.emit_call_result(v, true, 0);
+            }
+            ssa::OP_ATOMICSTORE => {
+                let addr = self.val_in(v.args[0], machine::BASE);
+                let val = self.val_in(v.args[1], machine::V1);
+                let sz = if v.aux_int > 0 { v.aux_int } else { 8 };
+                self.m.atomic_store(sz, val, addr);
+            }
+            ssa::OP_ATOMICADD => {
+                let addr = self.val_in(v.args[0], machine::BASE);
+                let delta = self.val_in(v.args[1], machine::I1);
+                let sz = if v.aux_int > 0 { v.aux_int } else { 8 };
+                self.m.atomic_add(sz, machine::V1, delta, addr);
+                if sz < 8 {
+                    self.m.zero_ext(machine::V1, machine::V1, sz);
+                }
+                self.emit_call_result(v, true, 0);
+            }
+            ssa::OP_ATOMICCAS => {
+                let addr = self.val_in(v.args[0], machine::BASE);
+                self.val_into(v.args[1], machine::V1);
+                let new_val = self.val_in(v.args[2], machine::I1);
+                let sz = if v.aux_int > 0 { v.aux_int } else { 8 };
+                if sz < 8 {
+                    self.m.zero_ext(machine::V1, machine::V1, sz);
+                }
+                self.m.mov(machine::V2, machine::V1);
+                self.m.atomic_cas(sz, machine::V1, new_val, addr);
+                if sz < 8 {
+                    self.m.zero_ext(machine::V1, machine::V1, sz);
+                }
+                self.m.cmp(machine::V1, machine::V2);
+                self.m.set_cond(machine::V1, machine::EQ);
+                self.emit_call_result(v, true, 0);
+            }
+            ssa::OP_CALL => {
+                self.emit_direct_call(v);
+            }
+            ssa::OP_CCALL => {
+                self.emit_ccall(v);
+            }
+            ssa::OP_RETURN => {
+                self.emit_return(v);
+            }
+            ssa::OP_PANIC => {
+                self.m.trap();
+            }
+            _ => {
+                self.m.trap();
+            }
+        }
+    }
+
+    fn mask_narrow(&mut self, r: Reg, ty: ssa::Ty) {
+        let sz = ssa::ty_size(ty);
+        if sz > 0 && sz < 8 && !ssa::is_float(ty) {
+            self.m.zero_ext(r, r, sz);
+        }
+    }
+
+    fn emit_int_bin(&mut self, v: Mut<ssa::Value>) {
+        let signed = (v.aux_int & 2) != 0;
+        let sz = ssa::ty_size(v.ty);
+        let d = self.dst_reg(v, machine::V1);
+
+        // Immediate fast paths for ADD/SUB/SHL/SHR/logic.
+        if v.args[1].op == ssa::OP_CONST
+            && self.al.reg[v.args[1].id as usize] < 0
+            && self.al.slot[v.args[1].id as usize] < 0
+        {
+            let c = v.args[1].aux_int;
+            match v.op {
+                ssa::OP_ADD => {
+                    let a = self.val_in(v.args[0], machine::V1);
+                    self.m.addr_of(d, a, c);
+                    self.mask_narrow(d, v.ty);
+                    self.store_out(v, d);
+                    return;
+                }
+                ssa::OP_SUB => {
+                    let a = self.val_in(v.args[0], machine::V1);
+                    self.m.addr_of(d, a, c.wrapping_neg());
+                    self.mask_narrow(d, v.ty);
+                    self.store_out(v, d);
+                    return;
+                }
+                ssa::OP_SHL | ssa::OP_SHR => {
+                    let bits = if sz > 0 { 8 * sz } else { 64 };
+                    let sh = c & (bits - 1);
+                    let mut a = self.val_in(v.args[0], machine::V1);
+                    if v.op == ssa::OP_SHR && sz < 8 {
+                        if signed {
+                            self.m.sign_ext(machine::T1, a, sz);
+                        } else {
+                            self.m.zero_ext(machine::T1, a, sz);
+                        }
+                        a = machine::T1;
+                    }
+                    let mop = if v.op == ssa::OP_SHL {
+                        machine::SHL
+                    } else if signed {
+                        machine::SHR_S
+                    } else {
+                        machine::SHR_U
+                    };
+                    self.m.shift_imm(mop, d, a, sh);
+                    self.mask_narrow(d, v.ty);
+                    self.store_out(v, d);
+                    return;
+                }
+                ssa::OP_AND | ssa::OP_OR | ssa::OP_XOR => {
+                    if self.m.can_logic_imm(c) {
+                        let a = self.val_in(v.args[0], machine::V1);
+                        let mop = match v.op {
+                            ssa::OP_AND => machine::AND,
+                            ssa::OP_OR => machine::OR,
+                            _ => machine::XOR,
+                        };
+                        self.m.logic_imm(mop, d, a, c);
+                        self.mask_narrow(d, v.ty);
+                        self.store_out(v, d);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut a = self.val_in(v.args[0], machine::I1);
+        let mut b = self.val_in(v.args[1], machine::I2);
+        if sz < 8 && (v.op == ssa::OP_DIV || v.op == ssa::OP_REM || v.op == ssa::OP_SHR) {
+            if signed {
+                self.m.sign_ext(machine::I1, a, sz);
+                if v.op != ssa::OP_SHR {
+                    self.m.sign_ext(machine::I2, b, sz);
+                }
+            } else {
+                self.m.zero_ext(machine::I1, a, sz);
+                if v.op != ssa::OP_SHR {
+                    self.m.zero_ext(machine::I2, b, sz);
+                }
+            }
+            a = machine::I1;
+            if v.op != ssa::OP_SHR {
+                b = machine::I2;
+            }
+        }
+        let mop = match v.op {
+            ssa::OP_ADD => machine::ADD,
+            ssa::OP_SUB => machine::SUB,
+            ssa::OP_MUL => machine::MUL,
+            ssa::OP_DIV => {
+                if signed {
+                    machine::DIV_S
+                } else {
+                    machine::DIV_U
+                }
+            }
+            ssa::OP_REM => {
+                if signed {
+                    machine::REM_S
+                } else {
+                    machine::REM_U
+                }
+            }
+            ssa::OP_AND => machine::AND,
+            ssa::OP_OR => machine::OR,
+            ssa::OP_XOR => machine::XOR,
+            ssa::OP_SHL => machine::SHL,
+            _ => {
+                if signed {
+                    machine::SHR_S
+                } else {
+                    machine::SHR_U
+                }
+            }
+        };
+        self.m.arith(mop, d, a, b);
+        self.mask_narrow(d, v.ty);
+        self.store_out(v, d);
+    }
+
+    fn emit_int_cmp(&mut self, v: Mut<ssa::Value>) -> Cond {
+        let signed = v.aux_int != 0;
+        let sz = ssa::ty_size(v.args[0].ty);
+        let mut a = self.val_in(v.args[0], machine::I1);
+        if sz < 8 {
+            if signed {
+                self.m.sign_ext(machine::I1, a, sz);
+            } else {
+                self.m.zero_ext(machine::I1, a, sz);
+            }
+            a = machine::I1;
+        }
+        if v.args[1].op == ssa::OP_CONST
+            && self.al.reg[v.args[1].id as usize] < 0
+            && self.al.slot[v.args[1].id as usize] < 0
+        {
+            let mut c = v.args[1].aux_int;
+            if sz < 8 {
+                let sh = 64 - 8 * sz;
+                c = if signed {
+                    (c << sh) >> sh
+                } else {
+                    ((c as u64) << sh >> sh) as i64
+                };
+            }
+            self.m.cmp_imm(a, c);
+        } else {
+            let mut b = self.val_in(v.args[1], machine::I2);
+            if sz < 8 {
+                if signed {
+                    self.m.sign_ext(machine::I2, b, sz);
+                } else {
+                    self.m.zero_ext(machine::I2, b, sz);
+                }
+                b = machine::I2;
+            }
+            self.m.cmp(a, b);
+        }
+        match v.op {
+            ssa::OP_EQ => machine::EQ,
+            ssa::OP_NE => machine::NE,
+            ssa::OP_LT => {
+                if signed {
+                    machine::LT
+                } else {
+                    machine::LTU
+                }
+            }
+            _ => {
+                if signed {
+                    machine::LE
+                } else {
+                    machine::LEU
+                }
+            }
+        }
+    }
+
+    fn emit_direct_call(&mut self, v: Mut<ssa::Value>) {
+        let d = match &v.aux {
+            ssa::Aux::Call(d) => *d,
+            _ => return,
+        };
+        let mut ds: Vec<Loc> = Vec::new();
+        let mut ss: Vec<Loc> = Vec::new();
+        for k in 0..d.slots.len() {
+            let sl = &d.slots[k];
+            let arg = v.args[k];
+            if sl.kind == abi::S_REG {
+                ds.push(Loc {
+                    kind: 0,
+                    fp: false,
+                    f64: false,
+                    reg: sl.reg,
+                    off: 0,
+                    val: None,
+                });
+                ss.push(self.loc_of(arg));
+            } else {
+                let r = self.val_in(arg, machine::V1);
+                if ssa::is_float(arg.ty) {
+                    self.m.fstore(ssa::ty_size(arg.ty), r, machine::SP, sl.off);
+                } else {
+                    self.m.store(8, r, machine::SP, sl.off);
+                }
+            }
+        }
+        self.parallel_copy(ds.as_mut_slice(), ss.as_mut_slice());
+        // Clear RET so callees with stack params know we read V1 directly.
+        self.m.mov_imm(machine::RET, 0);
+        self.m.call(&d.sym);
+        self.emit_call_result(v, d.ret_words > 0, 0);
+    }
+
+    fn emit_ccall(&mut self, v: Mut<ssa::Value>) {
+        let d = match &v.aux {
+            ssa::Aux::Call(d) => *d,
+            _ => return,
+        };
+        let mut fptr: Option<Mut<ssa::Value>> = None;
+        for k in 0..d.slots.len() {
+            let sl = &d.slots[k];
+            let arg = v.args[k];
+            if sl.kind == abi::S_CODE {
+                fptr = Some(arg);
+            } else if ssa::is_float(arg.ty) {
+                let r = self.val_in(arg, machine::F0);
+                if arg.ty == ssa::T_F64 {
+                    self.m.fstore(8, r, machine::SP, sl.off);
+                } else {
+                    self.m.fmov_from(machine::V1, r, false);
+                    self.m.store(8, machine::V1, machine::SP, sl.off);
+                }
+            } else {
+                let r = self.val_in(arg, machine::V1);
+                self.m.store(8, r, machine::SP, sl.off);
+            }
+        }
+        if let Some(fv) = fptr {
+            self.val_into(fv, machine::BASE);
+            self.m.call_c("", machine::BASE, &d.cargs, &d.cret);
+        } else {
+            self.m
+                .call_c(d.sym.as_str(), machine::BASE, &d.cargs, &d.cret);
+        }
+        self.emit_call_result(v, d.cret.kind != machine::CR_NONE, d.ext);
+    }
+
+    fn emit_call_result(&mut self, call_v: Mut<ssa::Value>, has_ret: bool, ext: i64) {
+        if !has_ret {
+            return;
+        }
+        // Find the OP_SELECT(call_v, 0) result value in the same block.
+        let Some(b) = call_v.block else {
+            return;
+        };
+        let mut res_v: Option<Mut<ssa::Value>> = None;
+        for vv in b.values.iter() {
+            let x = *vv;
+            if x.op == ssa::OP_SELECT
+                && x.aux_int == 0
+                && !x.args.is_empty()
+                && x.args[0].id == call_v.id
+            {
+                res_v = Some(x);
+                break;
+            }
+        }
+        let Some(rv) = res_v else {
+            return;
+        };
+        if ssa::is_float(rv.ty) {
+            let dst = self.dst_reg(rv, machine::F0);
+            self.m.fmov_to(dst, machine::V1, rv.ty == ssa::T_F64);
+            self.store_out(rv, dst);
+        } else {
+            let dst = self.dst_reg(rv, machine::V1);
+            if ext > 0 && ext < 8 {
+                self.m.zero_ext(dst, machine::V1, ext);
+            } else if dst != machine::V1 {
+                self.m.mov(dst, machine::V1);
+            }
+            self.store_out(rv, dst);
+        }
+    }
+
+    fn emit_return(&mut self, v: Mut<ssa::Value>) {
+        if self.f.sig.ret != Type::Void && v.args.len() > 1 {
+            let a = v.args[0];
+            if ssa::is_float(a.ty) {
+                let r = self.val_in(a, machine::F0);
+                self.m.fmov_from(machine::V1, r, a.ty == ssa::T_F64);
+            } else {
+                self.val_into(a, machine::V1);
+            }
+            if !self.fast_ret {
+                self.m.load(8, machine::BASE, machine::FP, SLOT_RET_OFF);
+                let skip = self.m.new_label();
+                self.m.branch_zero(machine::BASE, skip);
+                self.m
+                    .store(self.f.sig.ret.size(), machine::V1, machine::BASE, 0);
+                self.m.bind(skip);
+            }
+        }
+        self.m.epilogue_saved(self.saved.as_slice());
+    }
+
+    fn emit_term(&mut self, b: Mut<ssa::Block>, next_bi: i64, to: &[usize], lbls: &[Label]) {
+        let bi = b.id as usize;
+        match b.kind {
+            ssa::B_PLAIN => {
+                self.emit_edge_moves(bi);
+                let succ = b.succs[0].id as usize;
+                let dst = to[succ];
+                if dst as i64 != next_bi {
+                    self.m.jump(lbls[dst]);
+                }
+            }
+            ssa::B_IF => {
+                let t_succ = b.succs[0].id as usize;
+                let f_succ = b.succs[1].id as usize;
+                let t_dst = to[t_succ];
+                let f_dst = to[f_succ];
+                let c = b.control.unwrap();
+                if t_dst as i64 == next_bi {
+                    self.emit_branch_on(c, false, lbls[f_dst]);
+                } else if f_dst as i64 == next_bi {
+                    self.emit_branch_on(c, true, lbls[t_dst]);
+                } else {
+                    self.emit_branch_on(c, true, lbls[t_dst]);
+                    self.m.jump(lbls[f_dst]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_branch_on(&mut self, c: Mut<ssa::Value>, jump_if_true: bool, target: Label) {
+        if self.fused[c.id as usize] {
+            match c.op {
+                ssa::OP_EQ | ssa::OP_NE | ssa::OP_LT | ssa::OP_LE => {
+                    let cond = self.emit_int_cmp(c);
+                    let bc = if jump_if_true {
+                        cond
+                    } else {
+                        invert_cond(cond)
+                    };
+                    self.m.branch_if(bc, target);
+                    return;
+                }
+                ssa::OP_FEQ | ssa::OP_FNE | ssa::OP_FLT | ssa::OP_FLE => {
+                    let a = self.val_in(c.args[0], machine::F0);
+                    let b = self.val_in(c.args[1], machine::F1);
+                    let f64 = c.args[0].ty == ssa::T_F64;
+                    let cond = match c.op {
+                        ssa::OP_FEQ => machine::EQ,
+                        ssa::OP_FNE => machine::NE,
+                        ssa::OP_FLT => machine::LT,
+                        _ => machine::LE,
+                    };
+                    self.m.fbranch(cond, a, b, f64, !jump_if_true, target);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let r = self.val_in(c, machine::V1);
+        if jump_if_true {
+            self.m.branch_non_zero(r, target);
+        } else {
+            self.m.branch_zero(r, target);
+        }
+    }
+}
+
+/// Compiles a list of [`Function`]s and [`DataItem`]s into an [`Object`]
+/// inside the caller's active arena scope.
+pub(crate) fn build_object(
+    target: &Target,
+    funcs: &[Function],
+    data: &[DataItem],
+    entry_symbol: Option<&str>,
+) -> Result<Mut<Object>, String> {
+    let mut o = obj::new_object(target.arch());
+
+    // Always define the dummy 8-byte zero location symbol for `c_callback`.
+    let _ = o.define(DUMMY_LOC_SYM, obj::RO_DATA, 8, false);
+    o.zeros(obj::RO_DATA, 8);
+
+    // Emit user static data.
+    for d in data.iter() {
+        let sec = if d.writable { obj::DATA } else { obj::RO_DATA };
+        let al = if d.align < 1 { 1 } else { d.align as usize };
+        let _ = o.define(d.name.as_str(), sec, al, true);
+        o.append(sec, d.bytes.as_slice());
+    }
+
+    // Compile and append each function.
+    for f in funcs.iter() {
+        let cf = Emitter::compile(f, target)?;
+        let stack_sym = format!("{}.s", cf.name);
+        let reg_sym = format!("{}.r", cf.name);
+        let base = o.define(stack_sym.as_str(), obj::TEXT, 16, true);
+        o.append(obj::TEXT, cf.code.as_slice());
+        o.define_at(reg_sym.as_str(), obj::TEXT, base + cf.reg_off, true);
+        o.define_at(cf.name.as_str(), obj::TEXT, base + cf.c_off, true);
+        // For AOT executables, alias the chosen entry function to `_main` / `main`.
+        if let Some(entry) = entry_symbol {
+            if cf.name == entry {
+                let want = if target.is_macos() { "_main" } else { "main" };
+                if cf.name != want {
+                    o.define_at(want, obj::TEXT, base + cf.c_off, true);
+                }
+            }
+        }
+        for r in cf.relocs.iter() {
+            o.reloc(obj::TEXT, (base as u32) + r.off, r.kind, r.sym.as_str());
+        }
+    }
+
+    Ok(o)
+}
+
+// --- High-level AOT Module ---------------------------------------------------
+
+/// Ahead-of-Time (AOT) compilation module for emitting relocatable objects or
+/// standalone native executables (Mach-O, ELF, PE/COFF).
+///
+/// # Example
+///
+/// ```fero
+/// use codegen::{AotModule, Function, Signature, Target, Type};
+///
+/// let mut fb = Function::builder("main", Signature::new(Vec::new(), Type::I32));
+/// let zero = fb.iconst(Type::I32, 0);
+/// fb.ret(zero);
+///
+/// let mut aot = AotModule::new(Target::linux_x64());
+/// aot.define_function(fb.build());
+/// let elf = aot.link_executable("demo").unwrap();
+/// assert_eq!(&elf[0..4], &[0x7f, b'E', b'L', b'F']);
+/// ```
+#[cfg(feature = "aot")]
+pub struct AotModule {
+    target: Target,
+    funcs: Vec<Function>,
+    data: Vec<DataItem>,
+    imports: Vec<(String, String)>,
+    entry: String,
+}
+
+#[cfg(feature = "aot")]
+impl AotModule {
+    /// Creates a new AOT module for `target` with default entry function `"main"`.
+    pub fn new(target: Target) -> AotModule {
+        AotModule {
+            target,
+            funcs: Vec::new(),
+            data: Vec::new(),
+            imports: Vec::new(),
+            entry: "main".to_string(),
+        }
+    }
+
+    /// Returns the module's target.
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Overrides the entry function name linked as `_main` (macOS) / `main` (ELF/PE).
+    pub fn set_entry_symbol(&mut self, name: &str) {
+        self.entry = name.to_string();
+    }
+
+    /// Declares a dynamic library import (`symbol` resolved from `library`,
+    /// e.g. `"_exit"` from `"/usr/lib/libSystem.B.dylib"` on macOS or `"exit"`
+    /// from `"libc.so.6"` on Linux).
+    pub fn declare_import(&mut self, symbol: &str, library: &str) {
+        self.imports.push((symbol.to_string(), library.to_string()));
+    }
+
+    /// Adds a read-only static data symbol to the module.
+    pub fn define_rodata(&mut self, name: &str, bytes: &[u8], align: u32) {
+        let mut v = Vec::with_capacity(bytes.len());
+        v.extend_from_slice(bytes);
+        self.data.push(DataItem {
+            name: name.to_string(),
+            bytes: v,
+            align,
+            writable: false,
+        });
+    }
+
+    /// Adds a writable static data symbol to the module.
+    pub fn define_data(&mut self, name: &str, bytes: &[u8], align: u32) {
+        let mut v = Vec::with_capacity(bytes.len());
+        v.extend_from_slice(bytes);
+        self.data.push(DataItem {
+            name: name.to_string(),
+            bytes: v,
+            align,
+            writable: true,
+        });
+    }
+
+    /// Adds a [`Function`] to the module.
+    pub fn define_function(&mut self, func: Function) {
+        self.funcs.push(func);
+    }
+
+    /// Compiles all functions and data into a relocatable [`Object`] allocated
+    /// in the caller's active [`crate::arena::scope`] (for multi-module merging
+    /// via [`crate::merge::merge`]).
+    pub fn emit_object(&self) -> Result<Mut<Object>, String> {
+        let mut o = build_object(
+            &self.target,
+            self.funcs.as_slice(),
+            self.data.as_slice(),
+            Some(self.entry.as_str()),
+        )?;
+        for (sym, lib) in self.imports.iter() {
+            o.undefined(sym.as_str());
+            if !lib.is_empty() {
+                o.import_from(sym.as_str(), lib.as_str());
+            }
+        }
+        Ok(o)
+    }
+
+    /// Compiles all functions and data, then links a standalone native
+    /// executable binary (Mach-O on macOS, ELF on Linux, PE/COFF on Windows).
+    ///
+    /// The module must define the configured entry function (default `"main"`).
+    /// `image_id` is used as the code-signature identifier on macOS Mach-O.
+    pub fn link_executable(&self, image_id: &str) -> Result<Vec<u8>, String> {
+        crate::arena::scope(|| {
+            let o = self.emit_object()?;
+            if self.target.is_macos() {
+                crate::link::macho::link(o.r(), image_id)
+            } else if self.target.is_linux() {
+                crate::link::elf::link(o.r())
+            } else if self.target.is_windows() {
+                crate::link::pe::link(o.r())
+            } else {
+                Err(format!(
+                    "codegen: executable linking not supported for {}-{}",
+                    self.target.os(),
+                    self.target.arch()
+                ))
+            }
+        })
+    }
+}

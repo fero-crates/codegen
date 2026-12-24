@@ -1,0 +1,421 @@
+//! Cross-platform in-memory JIT compiler and runtime loader.
+//!
+//! [`JitModule`] compiles [`crate::Function`] values into native
+//! machine code for the host CPU, resolves internal and external host symbols
+//! (synthesizing far-call veneers automatically for ARM64 ±128 MiB / AMD64 ±2 GiB
+//! jumps), applies relocations in memory, switches pages to read+execute (W^X),
+//! and returns a [`JitCode`] handle from which C-ABI function pointers can be
+//! retrieved and called directly.
+//!
+//! # Example
+//!
+//! ```fero
+//! use codegen::{Function, Signature, Type, jit::JitModule};
+//!
+//! let mut fb = Function::builder("add", Signature::new(vec![Type::I64, Type::I64], Type::I64));
+//! let sum = fb.add(fb.param(0), fb.param(1));
+//! fb.ret(sum);
+//!
+//! let mut jit = JitModule::new();
+//! jit.define_function(fb.build());
+//! let code = jit.finalize().unwrap();
+//! let addr = code.get_fn_ptr("add").unwrap();
+//! let add: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
+//! assert_eq!(add(20, 22), 42);
+//! ```
+
+pub mod mem;
+
+use std::collections::HashMap;
+
+use crate::{
+    bits::put64,
+    builder::{Function, Target},
+    emit::{self, DataItem},
+    enc::arm64,
+    jit::mem::{DataBuffer, ExecBuffer},
+    obj,
+};
+
+fn align_up(x: usize, a: usize) -> usize {
+    if a <= 1 {
+        return x;
+    }
+    (x + a - 1) & !(a - 1)
+}
+
+fn get32(b: &[u8], at: usize) -> u32 {
+    (b[at] as u32)
+        | ((b[at + 1] as u32) << 8)
+        | ((b[at + 2] as u32) << 16)
+        | ((b[at + 3] as u32) << 24)
+}
+
+fn set32_slice(b: &mut [u8], at: usize, v: u32) {
+    b[at] = v as u8;
+    b[at + 1] = (v >> 8) as u8;
+    b[at + 2] = (v >> 16) as u8;
+    b[at + 3] = (v >> 24) as u8;
+}
+
+fn set64(b: &mut [u8], at: usize, v: u64) {
+    b[at] = v as u8;
+    b[at + 1] = (v >> 8) as u8;
+    b[at + 2] = (v >> 16) as u8;
+    b[at + 3] = (v >> 24) as u8;
+    b[at + 4] = (v >> 32) as u8;
+    b[at + 5] = (v >> 40) as u8;
+    b[at + 6] = (v >> 48) as u8;
+    b[at + 7] = (v >> 56) as u8;
+}
+
+/// Emits a 16-byte far-call veneer jumping to absolute 64-bit `target_addr`.
+fn emit_veneer(out: &mut Vec<u8>, is_arm64: bool, target_addr: u64) {
+    if is_arm64 {
+        // LDR x16, #8  (0x58000050)
+        // BR  x16      (0xD61F0200)
+        // .quad target_addr
+        let ldr: u32 = 0x58000050;
+        let br: u32 = 0xD61F0200;
+        out.push(ldr as u8);
+        out.push((ldr >> 8) as u8);
+        out.push((ldr >> 16) as u8);
+        out.push((ldr >> 24) as u8);
+        out.push(br as u8);
+        out.push((br >> 8) as u8);
+        out.push((br >> 16) as u8);
+        out.push((br >> 24) as u8);
+        put64(out, target_addr);
+    } else {
+        // JMP QWORD PTR [RIP + 0]  (FF 25 00 00 00 00)
+        // .quad target_addr
+        // NOP; NOP                 (90 90)
+        out.push(0xFF);
+        out.push(0x25);
+        out.push(0x00);
+        out.push(0x00);
+        out.push(0x00);
+        out.push(0x00);
+        put64(out, target_addr);
+        out.push(0x90);
+        out.push(0x90);
+    }
+}
+
+/// Patches a single machine-code relocation at `code[at]` (runtime PC `pc`)
+/// to `target`.
+fn patch_code(
+    code: &mut [u8],
+    at: usize,
+    pc: u64,
+    kind: obj::RelocKind,
+    target: u64,
+) -> Result<(), String> {
+    match kind {
+        obj::BRANCH26 => match arm64::patch_branch26(get32(code, at), target as i64 - pc as i64) {
+            Some(w) => set32_slice(code, at, w),
+            None => return Err("jit: arm64 branch out of range".to_string()),
+        },
+        obj::PAGE21 => {
+            let pages = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+            match arm64::patch_page21(get32(code, at), pages) {
+                Some(w) => set32_slice(code, at, w),
+                None => return Err("jit: arm64 adrp out of range".to_string()),
+            }
+        }
+        obj::PAGE_OFF12 | obj::PAGE_OFF12_LD64 => {
+            let w = arm64::patch_pageoff12(get32(code, at), (target & 0xfff) as u32);
+            set32_slice(code, at, w);
+        }
+        obj::CALL32 | obj::PC32 => {
+            let delta = target as i64 - (pc as i64 + 4);
+            if delta >= (1i64 << 31) || delta < -(1i64 << 31) {
+                return Err("jit: amd64 rel32 out of range".to_string());
+            }
+            set32_slice(code, at, delta as u32);
+        }
+        obj::ABS64 => {
+            set64(code, at, target);
+        }
+        _ => return Err(format!("jit: unsupported relocation kind {}", kind)),
+    }
+    Ok(())
+}
+
+/// Builder for compiling and linking a set of functions and data directly into
+/// executable host memory.
+pub struct JitModule {
+    target: Target,
+    funcs: Vec<Function>,
+    data: Vec<DataItem>,
+    /// External symbol address and whether it is a callable function (`true`)
+    /// or a data object (`false`).
+    externs: HashMap<String, (usize, bool)>,
+}
+
+impl JitModule {
+    /// Creates a new JIT module targeting the current host CPU and OS.
+    pub fn new() -> JitModule {
+        JitModule {
+            target: Target::host(),
+            funcs: Vec::new(),
+            data: Vec::new(),
+            externs: HashMap::new(),
+        }
+    }
+
+    /// Returns the host target detected for this JIT module.
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Registers an external host `extern "C"` function symbol at runtime address `addr`.
+    ///
+    /// Calls and address lookups for external functions automatically use a
+    /// far-call veneer so any 64-bit host address is reachable.
+    pub fn define_extern(&mut self, name: &str, addr: usize) {
+        self.define_extern_fn(name, addr);
+    }
+
+    /// Registers an external host `extern "C"` function symbol at runtime address `addr`.
+    pub fn define_extern_fn(&mut self, name: &str, addr: usize) {
+        self.externs.insert(name.to_string(), (addr, true));
+    }
+
+    /// Registers an external host data object at runtime address `addr`.
+    ///
+    /// Unlike [`Self::define_extern_fn`], address lookups (`symbol_addr`) patch
+    /// directly to `addr` rather than a code veneer so loads and stores access
+    /// the host memory directly.
+    pub fn define_extern_data(&mut self, name: &str, addr: usize) {
+        self.externs.insert(name.to_string(), (addr, false));
+    }
+
+    /// Adds a read-only constant data symbol to the JIT module.
+    pub fn define_rodata(&mut self, name: &str, bytes: &[u8], align: u32) {
+        let mut v = Vec::with_capacity(bytes.len());
+        v.extend_from_slice(bytes);
+        self.data.push(DataItem {
+            name: name.to_string(),
+            bytes: v,
+            align,
+            writable: false,
+        });
+    }
+
+    /// Adds a writable static data symbol to the JIT module.
+    pub fn define_data(&mut self, name: &str, bytes: &[u8], align: u32) {
+        let mut v = Vec::with_capacity(bytes.len());
+        v.extend_from_slice(bytes);
+        self.data.push(DataItem {
+            name: name.to_string(),
+            bytes: v,
+            align,
+            writable: true,
+        });
+    }
+
+    /// Adds a [`Function`] to be compiled into this JIT module.
+    pub fn define_function(&mut self, func: Function) {
+        self.funcs.push(func);
+    }
+
+    /// Compiles all functions, lays out executable and data pages, applies
+    /// in-memory relocations, and makes the code executable.
+    pub fn finalize(self) -> Result<JitCode, String> {
+        let is_arm64 = self.target.is_arm64();
+        crate::arena::scope(|| {
+            let o = emit::build_object(
+                &self.target,
+                self.funcs.as_slice(),
+                self.data.as_slice(),
+                None,
+            )?;
+
+            // Collect defined symbols inside the compiled Object.
+            let mut defined: HashMap<String, (obj::Section, u64)> = HashMap::new();
+            for sy in o.syms.iter() {
+                defined.insert(sy.name.clone(), (sy.sec, sy.off));
+            }
+
+            // Identify external function symbols that need far-call veneers.
+            let mut veneer_idx: HashMap<String, usize> = HashMap::new();
+            let mut veneer_targets: Vec<u64> = Vec::new();
+            for r in o.relocs.iter() {
+                let sym_name = &o.names[r.sym as usize];
+                if defined.contains_key(sym_name) {
+                    continue;
+                }
+                let (ext_addr, is_fn) = match self.externs.get(sym_name) {
+                    Some((a, f)) => (*a as u64, *f),
+                    None => {
+                        return Err(format!("jit: undefined external symbol `{}`", sym_name));
+                    }
+                };
+                let needs_veneer = r.kind == obj::BRANCH26
+                    || r.kind == obj::CALL32
+                    || (is_fn
+                        && (r.kind == obj::PAGE21
+                            || r.kind == obj::PAGE_OFF12
+                            || r.kind == obj::PC32));
+                if needs_veneer && !veneer_idx.contains_key(sym_name) {
+                    let idx = veneer_targets.len();
+                    veneer_idx.insert(sym_name.clone(), idx);
+                    veneer_targets.push(ext_addr);
+                }
+            }
+
+            // Compute RX buffer layout: TEXT | veneers | RO_DATA | DATA_CONST.
+            let text_len = o.sects[obj::TEXT].len();
+            let veneers_off = align_up(text_len, 16);
+            let veneers_len = veneer_targets.len() * 16;
+            let ro_off = align_up(veneers_off + veneers_len, 16);
+            let ro_len = o.sects[obj::RO_DATA].len();
+            let dconst_off = align_up(ro_off + ro_len, 16);
+            let dconst_len = o.sects[obj::DATA_CONST].len();
+            let rx_total = dconst_off + dconst_len;
+
+            let mut rx_buf = ExecBuffer::allocate(rx_total)?;
+            let rx_base = rx_buf.addr() as u64;
+
+            // Allocate RW buffer for writable DATA if non-empty (hint adjacent to RX).
+            let data_len = o.sects[obj::DATA].len();
+            let mut rw_buf: Option<DataBuffer> = if data_len > 0 {
+                let hint = rx_buf.addr() + rx_buf.capacity();
+                Some(DataBuffer::allocate(data_len, hint)?)
+            } else {
+                None
+            };
+            let rw_base = match &rw_buf {
+                Some(b) => b.addr() as u64,
+                None => 0,
+            };
+
+            let sect_base: [u64; 4] = [
+                rx_base,
+                rx_base + ro_off as u64,
+                rx_base + dconst_off as u64,
+                rw_base,
+            ];
+
+            // Build staging byte buffers before copying into page memory.
+            let mut rx_image: Vec<u8> = Vec::with_capacity(rx_total);
+            rx_image.extend_from_slice(o.sects[obj::TEXT].as_slice());
+            while rx_image.len() < veneers_off {
+                rx_image.push(0);
+            }
+            for addr in veneer_targets.iter() {
+                emit_veneer(&mut rx_image, is_arm64, *addr);
+            }
+            while rx_image.len() < ro_off {
+                rx_image.push(0);
+            }
+            rx_image.extend_from_slice(o.sects[obj::RO_DATA].as_slice());
+            while rx_image.len() < dconst_off {
+                rx_image.push(0);
+            }
+            rx_image.extend_from_slice(o.sects[obj::DATA_CONST].as_slice());
+
+            let mut rw_image: Vec<u8> = Vec::with_capacity(data_len);
+            if data_len > 0 {
+                rw_image.extend_from_slice(o.sects[obj::DATA].as_slice());
+            }
+
+            // Build final runtime symbol address table.
+            let mut sym_addrs: HashMap<String, usize> = HashMap::new();
+            for sy in o.syms.iter() {
+                let addr = sect_base[sy.sec] + sy.off;
+                sym_addrs.insert(sy.name.clone(), addr as usize);
+            }
+
+            // Apply all relocations.
+            for r in o.relocs.iter() {
+                let sym_name = &o.names[r.sym as usize];
+                let target = if let Some((sec, off)) = defined.get(sym_name) {
+                    sect_base[*sec] + *off
+                } else if let Some((ext_addr, is_fn)) = self.externs.get(sym_name) {
+                    let use_veneer = r.kind != obj::ABS64
+                        && (*is_fn || r.kind == obj::BRANCH26 || r.kind == obj::CALL32);
+                    if use_veneer {
+                        if let Some(vi) = veneer_idx.get(sym_name) {
+                            rx_base + (veneers_off + (*vi) * 16) as u64
+                        } else {
+                            *ext_addr as u64
+                        }
+                    } else {
+                        *ext_addr as u64
+                    }
+                } else {
+                    return Err(format!("jit: undefined symbol `{}`", sym_name));
+                };
+
+                match r.sec {
+                    obj::TEXT => {
+                        let at = r.off as usize;
+                        let pc = rx_base + r.off as u64;
+                        if let Err(e) = patch_code(rx_image.as_mut_slice(), at, pc, r.kind, target)
+                        {
+                            return Err(format!(
+                                "{} for symbol `{}` (hint: for distant host data pointers, pass via `iconst(Type::Ptr, addr as i64)`)",
+                                e, sym_name
+                            ));
+                        }
+                    }
+                    obj::DATA_CONST => {
+                        let at = dconst_off + r.off as usize;
+                        set64(rx_image.as_mut_slice(), at, target);
+                    }
+                    obj::DATA => {
+                        let at = r.off as usize;
+                        set64(rw_image.as_mut_slice(), at, target);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Copy images into page memory and enforce W^X with RAII protection.
+            rx_buf.write_sealed(rx_image.as_slice())?;
+
+            if let Some(ref mut db) = rw_buf {
+                db.write_bytes(0, rw_image.as_slice())?;
+            }
+
+            Ok(JitCode {
+                symbols: sym_addrs,
+                _rx: rx_buf,
+                _rw: rw_buf,
+                code_len: text_len + veneers_len,
+            })
+        })
+    }
+}
+
+/// Compiled, executable JIT code held in memory.
+///
+/// The executable pages remain valid until this `JitCode` value is dropped.
+pub struct JitCode {
+    symbols: HashMap<String, usize>,
+    _rx: ExecBuffer,
+    _rw: Option<DataBuffer>,
+    code_len: usize,
+}
+
+impl JitCode {
+    /// Looks up the C-ABI entry address of compiled function `name`.
+    ///
+    /// Cast the returned address to an `extern "C" fn(...) -> ...` function
+    /// pointer via `std::mem::transmute` (while keeping `self` alive).
+    pub fn get_fn_ptr(&self, name: &str) -> Option<usize> {
+        self.symbols.get(name).copied()
+    }
+
+    /// Looks up the runtime address of any defined symbol (code or data).
+    pub fn get_symbol_addr(&self, name: &str) -> Option<usize> {
+        self.symbols.get(name).copied()
+    }
+
+    /// Returns the total byte size of executable code (including veneers).
+    pub fn code_size(&self) -> usize {
+        self.code_len
+    }
+}

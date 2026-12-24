@@ -1,0 +1,58 @@
+//! Standalone native code generation, SSA optimization, object emission,
+//! linking, and JIT execution library.
+//!
+//! `codegen` is a zero-dependency library crate providing:
+//!
+//! - **High-Level IR & AOT/JIT API** (`aot` / `jit` features): [`FunctionBuilder`], [`Function`],
+//!   [`Signature`], [`Type`], [`Target`], [`AotModule`], and [`jit::JitModule`]
+//! - **SSA IR, Optimizer & Register Allocator** (`ssa` feature): [`ssa`], [`target`]
+//! - **Native Linkers** (`link` feature): Mach-O, ELF, PE/COFF, and WebAssembly
+//! - **Encoders, Assemblers & Object Model**: [`enc`], [`asm`], [`obj`], [`dwarf`], [`merge`]
+//!
+//! # Quick Start
+//!
+//! Assemble native machine code directly (available with `--no-default-features`):
+//!
+//! ```fero
+//! let funcs = codegen::asm::assemble("arm64", "ret_42:\n    mov x0, #42\n    ret\n").unwrap();
+//! assert_eq!(funcs.len(), 1);
+//! assert_eq!(funcs[0].name, "ret_42");
+//! assert_eq!(funcs[0].code.len(), 8);
+//! ```
+//!
+//! For high-level SSA IR compilation, see [`jit::JitModule`] (in-memory JIT execution)
+//! and [`AotModule`] (standalone native executables).
+
+pub mod arena;
+pub mod asm;
+pub mod bits;
+pub mod dwarf;
+pub mod enc;
+pub mod lazylib;
+pub mod merge;
+pub mod obj;
+
+pub(crate) mod par;
+pub(crate) mod sha256;
+
+#[cfg(feature = "link")]
+pub mod link;
+#[cfg(feature = "ssa")]
+pub mod ssa;
+#[cfg(feature = "ssa")]
+pub mod target;
+
+#[cfg(any(feature = "aot", feature = "jit"))]
+mod builder;
+#[cfg(any(feature = "aot", feature = "jit"))]
+mod emit;
+
+#[cfg(any(feature = "aot", feature = "jit"))]
+pub use builder::{
+    BlockId, Function, FunctionBuilder, Signature, StackSlot, Target, Type, ValueId, VarId,
+};
+#[cfg(feature = "aot")]
+pub use emit::AotModule;
+
+#[cfg(feature = "jit")]
+pub mod jit;

@@ -1,0 +1,933 @@
+//! High-level, frontend-independent IR builder for constructing functions
+//! targeting both AOT executables ([`crate::AotModule`]) and in-memory JIT
+//! execution ([`crate::jit::JitModule`]).
+//!
+//! [`FunctionBuilder`] hides low-level SSA arena management and memory-state
+//! threading: mutable local variables (`declare_var` / `def_var` / `use_var`)
+//! and memory operations (`load` / `store` / calls) are lowered into strict
+//! SSA form automatically during code emission.
+
+#[cfg(target_arch = "aarch64")]
+fn host_arch() -> &'static str {
+    "arm64"
+}
+#[cfg(target_arch = "x86_64")]
+fn host_arch() -> &'static str {
+    "amd64"
+}
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn host_arch() -> &'static str {
+    "wasm32"
+}
+
+#[cfg(target_os = "macos")]
+fn host_os() -> &'static str {
+    "macos"
+}
+#[cfg(target_os = "linux")]
+fn host_os() -> &'static str {
+    "linux"
+}
+#[cfg(target_os = "windows")]
+fn host_os() -> &'static str {
+    "windows"
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn host_os() -> &'static str {
+    "js"
+}
+
+/// Compilation target architecture and operating system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    arch: String,
+    os: String,
+}
+
+impl Target {
+    /// Returns the target matching the current host machine.
+    pub fn host() -> Target {
+        Target {
+            arch: host_arch().to_string(),
+            os: host_os().to_string(),
+        }
+    }
+
+    /// Creates a `macos-arm64` target.
+    pub fn macos_arm64() -> Target {
+        Target {
+            arch: "arm64".to_string(),
+            os: "macos".to_string(),
+        }
+    }
+
+    /// Creates a `macos-amd64` target.
+    pub fn macos_x64() -> Target {
+        Target {
+            arch: "amd64".to_string(),
+            os: "macos".to_string(),
+        }
+    }
+
+    /// Creates a `linux-arm64` target.
+    pub fn linux_arm64() -> Target {
+        Target {
+            arch: "arm64".to_string(),
+            os: "linux".to_string(),
+        }
+    }
+
+    /// Creates a `linux-amd64` target.
+    pub fn linux_x64() -> Target {
+        Target {
+            arch: "amd64".to_string(),
+            os: "linux".to_string(),
+        }
+    }
+
+    /// Creates a `windows-amd64` target.
+    pub fn windows_x64() -> Target {
+        Target {
+            arch: "amd64".to_string(),
+            os: "windows".to_string(),
+        }
+    }
+
+    /// Returns the architecture name (`"arm64"`, `"amd64"`, or `"wasm32"`).
+    pub fn arch(&self) -> &str {
+        self.arch.as_str()
+    }
+
+    /// Returns the operating system name (`"macos"`, `"linux"`, `"windows"`, or `"js"`).
+    pub fn os(&self) -> &str {
+        self.os.as_str()
+    }
+
+    /// Returns `true` when targeting 64-bit ARM (`arm64` / `aarch64`).
+    pub fn is_arm64(&self) -> bool {
+        self.arch == "arm64"
+    }
+
+    /// Returns `true` when targeting 64-bit x86 (`amd64` / `x86_64`).
+    pub fn is_x64(&self) -> bool {
+        self.arch == "amd64"
+    }
+
+    /// Returns `true` when targeting macOS (Mach-O, Apple ABI).
+    pub fn is_macos(&self) -> bool {
+        self.os == "macos"
+    }
+
+    /// Returns `true` when targeting Linux (ELF).
+    pub fn is_linux(&self) -> bool {
+        self.os == "linux"
+    }
+
+    /// Returns `true` when targeting Windows (PE/COFF, Win64 ABI).
+    pub fn is_windows(&self) -> bool {
+        self.os == "windows"
+    }
+
+    /// Formats a C symbol name according to platform mangling rules
+    /// (prepends `_` on macOS Mach-O; leaves unchanged on ELF and PE).
+    pub fn c_symbol(&self, name: &str) -> String {
+        if self.is_macos() {
+            format!("_{}", name)
+        } else {
+            name.to_string()
+        }
+    }
+}
+
+/// Scalar value types supported by the high-level IR builder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    /// No value (valid only as a function return type).
+    Void,
+    /// Boolean value (`0` or `1`, 1 byte in memory).
+    Bool,
+    /// 8-bit integer.
+    I8,
+    /// 16-bit integer.
+    I16,
+    /// 32-bit integer.
+    I32,
+    /// 64-bit integer.
+    I64,
+    /// 32-bit IEEE-754 floating-point number.
+    F32,
+    /// 64-bit IEEE-754 floating-point number.
+    F64,
+    /// 64-bit machine pointer.
+    Ptr,
+}
+
+impl Type {
+    /// Size of this type in bytes (`0` for [`Type::Void`]).
+    pub fn size(&self) -> i64 {
+        match *self {
+            Type::Void => 0,
+            Type::Bool | Type::I8 => 1,
+            Type::I16 => 2,
+            Type::I32 | Type::F32 => 4,
+            Type::I64 | Type::F64 | Type::Ptr => 8,
+        }
+    }
+
+    /// Returns `true` for [`Type::F32`] and [`Type::F64`].
+    pub fn is_float(&self) -> bool {
+        matches!(*self, Type::F32 | Type::F64)
+    }
+
+    /// Converts this high-level type to the low-level SSA type tag.
+    pub fn to_ssa(&self) -> crate::ssa::Ty {
+        match *self {
+            Type::Void => crate::ssa::T_VOID,
+            Type::Bool => crate::ssa::T_BOOL,
+            Type::I8 => crate::ssa::T_I8,
+            Type::I16 => crate::ssa::T_I16,
+            Type::I32 => crate::ssa::T_I32,
+            Type::I64 => crate::ssa::T_I64,
+            Type::F32 => crate::ssa::T_F32,
+            Type::F64 => crate::ssa::T_F64,
+            Type::Ptr => crate::ssa::T_PTR,
+        }
+    }
+}
+
+/// Function signature (parameter types and return type).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    /// Parameter types in declaration order.
+    pub params: Vec<Type>,
+    /// Return type (`Type::Void` for functions that return nothing).
+    pub ret: Type,
+}
+
+impl Signature {
+    /// Creates a new function signature.
+    pub fn new(params: Vec<Type>, ret: Type) -> Signature {
+        Signature { params, ret }
+    }
+}
+
+/// Handle to a basic block inside a [`FunctionBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockId(pub usize);
+
+/// Handle to an SSA value inside a [`FunctionBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueId(pub usize);
+
+/// Handle to a mutable variable (promoted to SSA phis automatically).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarId(pub usize);
+
+/// Handle to a fixed-size stack allocation slot in a function frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackSlot(pub usize);
+
+/// Stack slot descriptor inside a [`Function`].
+#[derive(Clone, Debug)]
+pub(crate) struct SlotInfo {
+    pub(crate) size: i64,
+    pub(crate) align: i64,
+}
+
+/// High-level IR instruction lowered to `crate::ssa` during emission.
+#[derive(Clone, Debug)]
+pub(crate) enum InstKind {
+    Param(usize),
+    IConst(i64),
+    FConst(i64),
+    SymAddr(String),
+    StackAddr(usize),
+    /// Mutable variable write (resolved to SSA during lowering).
+    DefVar(usize, ValueId),
+    /// Mutable variable read (resolved to SSA phis during lowering).
+    UseVar(usize),
+    /// Explicit SSA phi node with `(predecessor, value)` incoming edges.
+    Phi(Vec<(BlockId, ValueId)>),
+    /// Unary op: `ssa::Op` + single operand + optional aux_int.
+    Unary(crate::ssa::Op, ValueId, i64),
+    /// Binary op: `ssa::Op` + two operands + optional aux_int.
+    Binary(crate::ssa::Op, ValueId, ValueId, i64),
+    /// Conditional select: `cond ? a : b`.
+    Select(ValueId, ValueId, ValueId),
+    /// Pointer offset: `base + off`.
+    PtrAdd(ValueId, ValueId),
+    /// Memory load from `addr + off`.
+    Load(ValueId, i64),
+    /// Memory store `val` into `addr + off`.
+    Store(ValueId, ValueId, i64),
+    /// Sequentially-consistent atomic load from `addr`.
+    AtomicLoad(ValueId),
+    /// Sequentially-consistent atomic store `val` into `addr`.
+    AtomicStore(ValueId, ValueId),
+    /// Sequentially-consistent atomic fetch-add `delta` at `addr`, returning old value.
+    AtomicAdd(ValueId, ValueId),
+    /// Sequentially-consistent atomic compare-and-swap at `addr`, returning bool swapped.
+    AtomicCas(ValueId, ValueId, ValueId),
+    /// Direct intra-module call to `name.r`.
+    CallDirect(String, Vec<ValueId>),
+    /// External C-ABI call to symbol `name`.
+    CallExtern(String, Signature, Vec<ValueId>),
+    /// Indirect C-ABI call through function pointer `fn_ptr`.
+    CallIndirect(ValueId, Signature, Vec<ValueId>),
+}
+
+/// One instruction entry inside a basic block.
+#[derive(Clone, Debug)]
+pub(crate) struct Inst {
+    pub(crate) id: ValueId,
+    pub(crate) ty: Type,
+    pub(crate) kind: InstKind,
+}
+
+/// Basic block terminator.
+#[derive(Clone, Debug)]
+pub(crate) enum Term {
+    None,
+    Jump(BlockId),
+    BrIf(ValueId, BlockId, BlockId),
+    Ret(Option<ValueId>),
+    Trap,
+}
+
+/// One basic block in a [`Function`].
+#[derive(Clone, Debug)]
+pub(crate) struct IrBlock {
+    pub(crate) insts: Vec<Inst>,
+    pub(crate) term: Term,
+}
+
+/// Finished, arena-independent high-level function IR ready to be compiled by
+/// [`crate::AotModule`] or [`crate::jit::JitModule`].
+#[derive(Clone, Debug)]
+pub struct Function {
+    /// Function symbol name (exported with C ABI).
+    pub name: String,
+    /// Function parameter and return types.
+    pub sig: Signature,
+    pub(crate) vars: Vec<Type>,
+    pub(crate) slots: Vec<SlotInfo>,
+    pub(crate) blocks: Vec<IrBlock>,
+    pub(crate) val_types: Vec<Type>,
+    /// Whether to run the SSA optimizer before register allocation.
+    pub optimize: bool,
+}
+
+impl Function {
+    /// Returns a [`FunctionBuilder`] for a new function with `name` and `sig`.
+    pub fn builder(name: &str, sig: Signature) -> FunctionBuilder {
+        FunctionBuilder::new(name, sig)
+    }
+
+    /// Enables or disables SSA optimization passes for this function (enabled by default).
+    pub fn with_optimize(mut self, enabled: bool) -> Function {
+        self.optimize = enabled;
+        self
+    }
+}
+
+/// Ergonomic builder for constructing a [`Function`].
+///
+/// The builder starts positioned at the entry block (`BlockId(0)`), with
+/// parameter values pre-bound (`param(0)`, `param(1)`, ...).
+pub struct FunctionBuilder {
+    name: String,
+    sig: Signature,
+    vars: Vec<Type>,
+    slots: Vec<SlotInfo>,
+    blocks: Vec<IrBlock>,
+    val_types: Vec<Type>,
+    params: Vec<ValueId>,
+    cur: BlockId,
+    optimize: bool,
+}
+
+impl FunctionBuilder {
+    /// Creates a new builder for function `name` with `sig`.
+    pub fn new(name: &str, sig: Signature) -> FunctionBuilder {
+        let mut fb = FunctionBuilder {
+            name: name.to_string(),
+            sig: sig.clone(),
+            vars: Vec::new(),
+            slots: Vec::new(),
+            blocks: Vec::new(),
+            val_types: Vec::new(),
+            params: Vec::new(),
+            cur: BlockId(0),
+            optimize: true,
+        };
+        fb.blocks.push(IrBlock {
+            insts: Vec::new(),
+            term: Term::None,
+        });
+        for i in 0..sig.params.len() {
+            let ty = sig.params[i];
+            let v = fb.push_inst(ty, InstKind::Param(i));
+            fb.params.push(v);
+        }
+        fb
+    }
+
+    /// Enables or disables SSA optimization passes for the built function.
+    pub fn set_optimize(&mut self, enabled: bool) {
+        self.optimize = enabled;
+    }
+
+    /// Returns the entry basic block (`BlockId(0)`).
+    pub fn entry_block(&self) -> BlockId {
+        BlockId(0)
+    }
+
+    /// Returns the currently active basic block.
+    pub fn current_block(&self) -> BlockId {
+        self.cur
+    }
+
+    /// Creates a new empty basic block and returns its handle.
+    pub fn create_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len());
+        self.blocks.push(IrBlock {
+            insts: Vec::new(),
+            term: Term::None,
+        });
+        id
+    }
+
+    /// Switches subsequent instruction emission to `block`.
+    pub fn switch_to_block(&mut self, block: BlockId) {
+        self.cur = block;
+    }
+
+    /// Returns the [`ValueId`] of parameter `index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index >= sig.params.len()`.
+    pub fn param(&self, index: usize) -> ValueId {
+        self.params[index]
+    }
+
+    /// Returns the [`Type`] of value `v`.
+    pub fn value_type(&self, v: ValueId) -> Type {
+        self.val_types[v.0]
+    }
+
+    // --- Variables & Phis ----------------------------------------------------
+
+    /// Declares a mutable local variable of type `ty`.
+    ///
+    /// Values written via [`Self::def_var`] and read via [`Self::use_var`] are
+    /// automatically promoted to SSA form with minimal phi nodes.
+    pub fn declare_var(&mut self, ty: Type) -> VarId {
+        let id = VarId(self.vars.len());
+        self.vars.push(ty);
+        id
+    }
+
+    /// Assigns `val` to mutable variable `var` in the current block.
+    pub fn def_var(&mut self, var: VarId, val: ValueId) {
+        self.push_inst(Type::Void, InstKind::DefVar(var.0, val));
+    }
+
+    /// Reads the current SSA value of mutable variable `var`.
+    pub fn use_var(&mut self, var: VarId) -> ValueId {
+        let ty = self.vars[var.0];
+        self.push_inst(ty, InstKind::UseVar(var.0))
+    }
+
+    /// Creates an explicit SSA phi node of type `ty` in the current block.
+    pub fn phi(&mut self, ty: Type) -> ValueId {
+        self.push_inst(ty, InstKind::Phi(Vec::new()))
+    }
+
+    /// Appends an incoming `(predecessor, value)` edge to an explicit phi node.
+    pub fn add_phi_incoming(&mut self, phi: ValueId, pred: BlockId, val: ValueId) {
+        for b in self.blocks.iter_mut() {
+            for inst in b.insts.iter_mut() {
+                if inst.id == phi {
+                    if let InstKind::Phi(edges) = &mut inst.kind {
+                        edges.push((pred, val));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // --- Stack Slots ---------------------------------------------------------
+
+    /// Allocates a stack slot of `size` bytes aligned to `align` bytes.
+    pub fn create_stack_slot(&mut self, size: i64, align: i64) -> StackSlot {
+        let id = StackSlot(self.slots.len());
+        let a = if align < 1 { 1 } else { align };
+        let s = if size < 1 { 1 } else { size };
+        self.slots.push(SlotInfo { size: s, align: a });
+        id
+    }
+
+    /// Computes the address (`Type::Ptr`) of stack slot `slot`.
+    pub fn stack_addr(&mut self, slot: StackSlot) -> ValueId {
+        self.push_inst(Type::Ptr, InstKind::StackAddr(slot.0))
+    }
+
+    // --- Constants -----------------------------------------------------------
+
+    /// Emits an integer or pointer constant of type `ty`.
+    pub fn iconst(&mut self, ty: Type, val: i64) -> ValueId {
+        self.push_inst(ty, InstKind::IConst(val))
+    }
+
+    /// Emits a boolean constant.
+    pub fn bconst(&mut self, val: bool) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::IConst(if val { 1 } else { 0 }))
+    }
+
+    /// Emits a 32-bit floating-point constant.
+    pub fn f32const(&mut self, val: f32) -> ValueId {
+        self.push_inst(Type::F32, InstKind::FConst(val.to_bits() as i64))
+    }
+
+    /// Emits a 64-bit floating-point constant.
+    pub fn f64const(&mut self, val: f64) -> ValueId {
+        self.push_inst(Type::F64, InstKind::FConst(val.to_bits() as i64))
+    }
+
+    /// Loads the runtime address (`Type::Ptr`) of a named symbol (data or function).
+    pub fn symbol_addr(&mut self, sym: &str) -> ValueId {
+        self.push_inst(Type::Ptr, InstKind::SymAddr(sym.to_string()))
+    }
+
+    // --- Integer Arithmetic --------------------------------------------------
+
+    /// Integer addition (`a + b`).
+    pub fn add(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_ADD, a, b, 0))
+    }
+
+    /// Integer subtraction (`a - b`).
+    pub fn sub(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_SUB, a, b, 0))
+    }
+
+    /// Integer multiplication (`a * b`).
+    pub fn mul(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_MUL, a, b, 0))
+    }
+
+    /// Signed integer division (`a / b`).
+    pub fn sdiv(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_DIV, a, b, 2))
+    }
+
+    /// Unsigned integer division (`a / b`).
+    pub fn udiv(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_DIV, a, b, 0))
+    }
+
+    /// Signed integer remainder (`a % b`).
+    pub fn srem(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_REM, a, b, 2))
+    }
+
+    /// Unsigned integer remainder (`a % b`).
+    pub fn urem(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_REM, a, b, 0))
+    }
+
+    /// Integer negation (`-a`).
+    pub fn neg(&mut self, a: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Unary(crate::ssa::OP_NEG, a, 0))
+    }
+
+    /// Bitwise AND (`a & b`).
+    pub fn and(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_AND, a, b, 0))
+    }
+
+    /// Bitwise OR (`a | b`).
+    pub fn or(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_OR, a, b, 0))
+    }
+
+    /// Bitwise XOR (`a ^ b`).
+    pub fn xor(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_XOR, a, b, 0))
+    }
+
+    /// Bitwise NOT (`!a`).
+    pub fn not(&mut self, a: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Unary(crate::ssa::OP_NOT, a, 0))
+    }
+
+    /// Shift left (`a << b`).
+    pub fn shl(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_SHL, a, b, 0))
+    }
+
+    /// Logical (unsigned) shift right (`a >> b`).
+    pub fn ushr(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_SHR, a, b, 0))
+    }
+
+    /// Arithmetic (signed) shift right (`a >> b`).
+    pub fn sshr(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_SHR, a, b, 2))
+    }
+
+    /// Count trailing zero bits of a 64-bit integer (`64` when `a == 0`).
+    pub fn ctz(&mut self, a: ValueId) -> ValueId {
+        self.push_inst(Type::I64, InstKind::Unary(crate::ssa::OP_CTZ, a, 0))
+    }
+
+    /// Count leading zero bits of a 64-bit integer (`64` when `a == 0`).
+    pub fn clz(&mut self, a: ValueId) -> ValueId {
+        self.push_inst(Type::I64, InstKind::Unary(crate::ssa::OP_CLZ, a, 0))
+    }
+
+    /// Reverses the 8 bytes of a 64-bit integer (endian byte-swap).
+    pub fn bswap(&mut self, a: ValueId) -> ValueId {
+        self.push_inst(Type::I64, InstKind::Unary(crate::ssa::OP_BSWAP, a, 0))
+    }
+
+    /// Rotates a 64-bit integer left by constant `bits` (masked to `1..=63`;
+    /// returns `a` unchanged when `bits % 64 == 0`).
+    pub fn rotl(&mut self, a: ValueId, bits: i64) -> ValueId {
+        let n = bits & 63;
+        if n == 0 {
+            return a;
+        }
+        self.push_inst(Type::I64, InstKind::Unary(crate::ssa::OP_ROTL, a, n))
+    }
+
+    // --- Floating-Point Arithmetic -------------------------------------------
+
+    /// Floating-point addition (`a + b`).
+    pub fn fadd(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_FADD, a, b, 0))
+    }
+
+    /// Floating-point subtraction (`a - b`).
+    pub fn fsub(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_FSUB, a, b, 0))
+    }
+
+    /// Floating-point multiplication (`a * b`).
+    pub fn fmul(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_FMUL, a, b, 0))
+    }
+
+    /// Floating-point division (`a / b`).
+    pub fn fdiv(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Binary(crate::ssa::OP_FDIV, a, b, 0))
+    }
+
+    /// Floating-point negation (`-a`).
+    pub fn fneg(&mut self, a: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Unary(crate::ssa::OP_FNEG, a, 0))
+    }
+
+    /// IEEE-754 square root.
+    pub fn fsqrt(&mut self, a: ValueId) -> ValueId {
+        let ty = self.val_types[a.0];
+        self.push_inst(ty, InstKind::Unary(crate::ssa::OP_FSQRT, a, 0))
+    }
+
+    // --- Conversions ---------------------------------------------------------
+
+    /// Sign-extends integer `a` to wider integer type `to`.
+    pub fn sext(&mut self, a: ValueId, to: Type) -> ValueId {
+        let src_sz = self.val_types[a.0].size();
+        self.push_inst(to, InstKind::Unary(crate::ssa::OP_SEXT, a, src_sz))
+    }
+
+    /// Zero-extends integer `a` to wider integer type `to`.
+    pub fn zext(&mut self, a: ValueId, to: Type) -> ValueId {
+        let src_sz = self.val_types[a.0].size();
+        self.push_inst(to, InstKind::Unary(crate::ssa::OP_ZEXT, a, src_sz))
+    }
+
+    /// Truncates integer `a` to narrower integer type `to`.
+    pub fn trunc(&mut self, a: ValueId, to: Type) -> ValueId {
+        let dst_sz = to.size();
+        self.push_inst(to, InstKind::Unary(crate::ssa::OP_TRUNC, a, dst_sz))
+    }
+
+    /// Converts integer `a` (signed if `signed`, else unsigned) to float `to`.
+    pub fn int_to_float(&mut self, a: ValueId, signed: bool, to: Type) -> ValueId {
+        let src_sz = self.val_types[a.0].size();
+        let aux = src_sz | if signed { 256 } else { 0 };
+        self.push_inst(to, InstKind::Unary(crate::ssa::OP_ITOF, a, aux))
+    }
+
+    /// Converts float `a` to integer `to` (signed if `signed`, else unsigned).
+    pub fn float_to_int(&mut self, a: ValueId, signed: bool, to: Type) -> ValueId {
+        let src_sz = self.val_types[a.0].size();
+        let aux = src_sz | if signed { 256 } else { 0 };
+        self.push_inst(to, InstKind::Unary(crate::ssa::OP_FTOI, a, aux))
+    }
+
+    /// Converts between `Type::F32` and `Type::F64`.
+    pub fn float_conv(&mut self, a: ValueId, to: Type) -> ValueId {
+        let src_sz = self.val_types[a.0].size();
+        self.push_inst(to, InstKind::Unary(crate::ssa::OP_FCONV, a, src_sz))
+    }
+
+    /// Reinterprets the bits of `a` as type `to` (same width).
+    pub fn bitcast(&mut self, a: ValueId, to: Type) -> ValueId {
+        let from = self.val_types[a.0];
+        let op = if from.is_float() && !to.is_float() {
+            crate::ssa::OP_FBITS
+        } else if !from.is_float() && to.is_float() {
+            crate::ssa::OP_FFROMBITS
+        } else {
+            crate::ssa::OP_RETYPE
+        };
+        self.push_inst(to, InstKind::Unary(op, a, 0))
+    }
+
+    // --- Comparisons ---------------------------------------------------------
+
+    /// Integer equality (`a == b`).
+    pub fn icmp_eq(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_EQ, a, b, 0))
+    }
+
+    /// Integer inequality (`a != b`).
+    pub fn icmp_ne(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_NE, a, b, 0))
+    }
+
+    /// Signed integer less-than (`a < b`).
+    pub fn icmp_slt(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, a, b, 1))
+    }
+
+    /// Signed integer less-than-or-equal (`a <= b`).
+    pub fn icmp_sle(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, a, b, 1))
+    }
+
+    /// Signed integer greater-than (`a > b`).
+    pub fn icmp_sgt(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, b, a, 1))
+    }
+
+    /// Signed integer greater-than-or-equal (`a >= b`).
+    pub fn icmp_sge(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, b, a, 1))
+    }
+
+    /// Unsigned integer less-than (`a < b`).
+    pub fn icmp_ult(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, a, b, 0))
+    }
+
+    /// Unsigned integer less-than-or-equal (`a <= b`).
+    pub fn icmp_ule(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, a, b, 0))
+    }
+
+    /// Unsigned integer greater-than (`a > b`).
+    pub fn icmp_ugt(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, b, a, 0))
+    }
+
+    /// Unsigned integer greater-than-or-equal (`a >= b`).
+    pub fn icmp_uge(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, b, a, 0))
+    }
+
+    /// Floating-point equality (`a == b`).
+    pub fn fcmp_eq(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_FEQ, a, b, 0))
+    }
+
+    /// Floating-point inequality (`a != b`).
+    pub fn fcmp_ne(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_FNE, a, b, 0))
+    }
+
+    /// Floating-point less-than (`a < b`).
+    pub fn fcmp_lt(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_FLT, a, b, 0))
+    }
+
+    /// Floating-point less-than-or-equal (`a <= b`).
+    pub fn fcmp_le(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_FLE, a, b, 0))
+    }
+
+    /// Floating-point greater-than (`a > b`).
+    pub fn fcmp_gt(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_FLT, b, a, 0))
+    }
+
+    /// Floating-point greater-than-or-equal (`a >= b`).
+    pub fn fcmp_ge(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_FLE, b, a, 0))
+    }
+
+    /// Conditional selection (`if cond != 0 { then_val } else { else_val }`).
+    pub fn select(&mut self, cond: ValueId, then_val: ValueId, else_val: ValueId) -> ValueId {
+        let ty = self.val_types[then_val.0];
+        self.push_inst(ty, InstKind::Select(cond, then_val, else_val))
+    }
+
+    // --- Memory --------------------------------------------------------------
+
+    /// Computes `base + byte_offset` as a `Type::Ptr`.
+    pub fn ptr_add(&mut self, base: ValueId, byte_offset: ValueId) -> ValueId {
+        self.push_inst(Type::Ptr, InstKind::PtrAdd(base, byte_offset))
+    }
+
+    /// Loads a value of type `ty` from `addr + offset`.
+    pub fn load(&mut self, ty: Type, addr: ValueId, offset: i64) -> ValueId {
+        self.push_inst(ty, InstKind::Load(addr, offset))
+    }
+
+    /// Stores `val` into `addr + offset`.
+    pub fn store(&mut self, val: ValueId, addr: ValueId, offset: i64) {
+        self.push_inst(Type::Void, InstKind::Store(val, addr, offset));
+    }
+
+    /// Sequentially-consistent atomic load of type `ty` (`I8`, `I16`, `I32`, `I64`, or `Ptr`)
+    /// from `addr`.
+    pub fn atomic_load(&mut self, ty: Type, addr: ValueId) -> ValueId {
+        self.push_inst(ty, InstKind::AtomicLoad(addr))
+    }
+
+    /// Sequentially-consistent atomic store of `val` into `addr`.
+    pub fn atomic_store(&mut self, val: ValueId, addr: ValueId) {
+        self.push_inst(Type::Void, InstKind::AtomicStore(addr, val));
+    }
+
+    /// Sequentially-consistent atomic fetch-and-add at `addr`, returning the
+    /// previous value.
+    pub fn atomic_add(&mut self, ty: Type, addr: ValueId, delta: ValueId) -> ValueId {
+        self.push_inst(ty, InstKind::AtomicAdd(addr, delta))
+    }
+
+    /// Sequentially-consistent atomic compare-and-swap at `addr`: if `*addr == expected`,
+    /// stores `desired` and returns `true`; otherwise returns `false`.
+    pub fn atomic_cas(&mut self, addr: ValueId, expected: ValueId, desired: ValueId) -> ValueId {
+        self.push_inst(Type::Bool, InstKind::AtomicCas(addr, expected, desired))
+    }
+
+    // --- Calls ---------------------------------------------------------------
+
+    /// Direct call to another function in the same module using the fast
+    /// internal register calling convention.
+    pub fn call(&mut self, name: &str, args: &[ValueId], ret: Type) -> Option<ValueId> {
+        let mut av = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            av.push(*a);
+        }
+        let v = self.push_inst(ret, InstKind::CallDirect(name.to_string(), av));
+        if ret == Type::Void { None } else { Some(v) }
+    }
+
+    /// Calls an external C-ABI symbol `name` (e.g. a host `extern "C"` helper
+    /// registered in `JitModule` or a libc symbol in `AotModule`).
+    pub fn call_extern(
+        &mut self,
+        name: &str,
+        sig: &Signature,
+        args: &[ValueId],
+    ) -> Option<ValueId> {
+        let mut av = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            av.push(*a);
+        }
+        let v = self.push_inst(
+            sig.ret,
+            InstKind::CallExtern(name.to_string(), sig.clone(), av),
+        );
+        if sig.ret == Type::Void { None } else { Some(v) }
+    }
+
+    /// Calls a C-ABI function pointer `fn_ptr`.
+    pub fn call_indirect(
+        &mut self,
+        fn_ptr: ValueId,
+        sig: &Signature,
+        args: &[ValueId],
+    ) -> Option<ValueId> {
+        let mut av = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            av.push(*a);
+        }
+        let v = self.push_inst(sig.ret, InstKind::CallIndirect(fn_ptr, sig.clone(), av));
+        if sig.ret == Type::Void { None } else { Some(v) }
+    }
+
+    // --- Terminators ---------------------------------------------------------
+
+    /// Unconditional branch to `target`.
+    pub fn jump(&mut self, target: BlockId) {
+        self.blocks[self.cur.0].term = Term::Jump(target);
+    }
+
+    /// Conditional branch: jumps to `then_block` if `cond != 0`, else `else_block`.
+    pub fn br_if(&mut self, cond: ValueId, then_block: BlockId, else_block: BlockId) {
+        self.blocks[self.cur.0].term = Term::BrIf(cond, then_block, else_block);
+    }
+
+    /// Returns `val` from the current function.
+    pub fn ret(&mut self, val: ValueId) {
+        self.blocks[self.cur.0].term = Term::Ret(Some(val));
+    }
+
+    /// Returns from a void function.
+    pub fn ret_void(&mut self) {
+        self.blocks[self.cur.0].term = Term::Ret(None);
+    }
+
+    /// Emits an unconditional hardware trap (unreachable / abort).
+    pub fn trap(&mut self) {
+        self.blocks[self.cur.0].term = Term::Trap;
+    }
+
+    /// Consumes the builder and returns the completed [`Function`].
+    pub fn build(self) -> Function {
+        Function {
+            name: self.name,
+            sig: self.sig,
+            vars: self.vars,
+            slots: self.slots,
+            blocks: self.blocks,
+            val_types: self.val_types,
+            optimize: self.optimize,
+        }
+    }
+
+    fn push_inst(&mut self, ty: Type, kind: InstKind) -> ValueId {
+        let id = ValueId(self.val_types.len());
+        self.val_types.push(ty);
+        self.blocks[self.cur.0].insts.push(Inst { id, ty, kind });
+        id
+    }
+}

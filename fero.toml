@@ -1,0 +1,21 @@
+[package]
+name = "codegen"
+version = "0.1.0"
+description = "Zero-dependency native code generation library: SSA IR, optimizer, greedy register allocator, ARM64/AMD64/Wasm32 emitters, Mach-O/ELF/PE/Wasm linkers, and cross-platform JIT runtime"
+license = "MIT"
+repository = "https://github.com/fero-crates/codegen"
+authors = ["Fero Contributors"]
+categories = ["compilers", "development-tools"]
+keywords = ["codegen", "ssa", "compiler", "jit", "assembler"]
+
+[dependencies]
+
+[features]
+default = ["aot", "jit"]
+ssa = []
+link = []
+aot = ["ssa", "link"]
+jit = ["ssa"]
+
+[doc]
+all-features = true

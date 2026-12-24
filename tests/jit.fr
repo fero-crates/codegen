@@ -1,0 +1,513 @@
+#![cfg(feature = "jit")]
+//! End-to-end integration tests for in-memory JIT compilation and execution.
+
+use codegen::{Function, Signature, Type, jit::JitModule};
+
+fn build_fib_func(name: &str) -> Function {
+    let mut fb = Function::builder(name, Signature::new(vec![Type::I64], Type::I64));
+    let n = fb.param(0);
+    let two = fb.iconst(Type::I64, 2);
+    let is_base = fb.icmp_slt(n, two);
+
+    let base_blk = fb.create_block();
+    let rec_blk = fb.create_block();
+    fb.br_if(is_base, base_blk, rec_blk);
+
+    fb.switch_to_block(base_blk);
+    fb.ret(n);
+
+    fb.switch_to_block(rec_blk);
+    let one = fb.iconst(Type::I64, 1);
+    let n1 = fb.sub(n, one);
+    let n2 = fb.sub(n, two);
+    let f1 = fb.call(name, &[n1], Type::I64).unwrap();
+    let f2 = fb.call(name, &[n2], Type::I64).unwrap();
+    let sum = fb.add(f1, f2);
+    fb.ret(sum);
+
+    fb.build()
+}
+
+#[test]
+fn add_i64() {
+    let mut fb = Function::builder("add", Signature::new(vec![Type::I64, Type::I64], Type::I64));
+    let sum = fb.add(fb.param(0), fb.param(1));
+    fb.ret(sum);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let addr = code.get_fn_ptr("add").unwrap();
+    let add: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
+    assert_eq!(add(20, 22), 42);
+    assert_eq!(add(-100, 35), -65);
+}
+
+#[test]
+fn recursive_fib() {
+    let mut jit = JitModule::new();
+    jit.define_function(build_fib_func("fib"));
+    let code = jit.finalize().unwrap();
+    let fib: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("fib").unwrap()) };
+    assert_eq!(fib(0), 0);
+    assert_eq!(fib(1), 1);
+    assert_eq!(fib(10), 55);
+    assert_eq!(fib(20), 6765);
+    assert_eq!(fib(25), 75025);
+}
+
+#[test]
+fn loop_sum_vars() {
+    let mut fb = Function::builder("sum_to", Signature::new(vec![Type::I64], Type::I64));
+    let n = fb.param(0);
+    let v_i = fb.declare_var(Type::I64);
+    let v_acc = fb.declare_var(Type::I64);
+    let zero = fb.iconst(Type::I64, 0);
+    fb.def_var(v_i, zero);
+    fb.def_var(v_acc, zero);
+
+    let hdr = fb.create_block();
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    fb.jump(hdr);
+
+    fb.switch_to_block(hdr);
+    let cur_i = fb.use_var(v_i);
+    let cond = fb.icmp_sle(cur_i, n);
+    fb.br_if(cond, body, exit);
+
+    fb.switch_to_block(body);
+    let cur_acc = fb.use_var(v_acc);
+    let next_acc = fb.add(cur_acc, cur_i);
+    let one = fb.iconst(Type::I64, 1);
+    let next_i = fb.add(cur_i, one);
+    fb.def_var(v_acc, next_acc);
+    fb.def_var(v_i, next_i);
+    fb.jump(hdr);
+
+    fb.switch_to_block(exit);
+    let res = fb.use_var(v_acc);
+    fb.ret(res);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let sum_to: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("sum_to").unwrap()) };
+    assert_eq!(sum_to(0), 0);
+    assert_eq!(sum_to(10), 55);
+    assert_eq!(sum_to(1000), 500500);
+}
+
+#[test]
+fn floating_point_hypot() {
+    let mut fb = Function::builder(
+        "hypot",
+        Signature::new(vec![Type::F64, Type::F64], Type::F64),
+    );
+    let a = fb.param(0);
+    let b = fb.param(1);
+    let aa = fb.fmul(a, a);
+    let bb = fb.fmul(b, b);
+    let sum = fb.fadd(aa, bb);
+    let root = fb.fsqrt(sum);
+    fb.ret(root);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let hypot: extern "C" fn(f64, f64) -> f64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("hypot").unwrap()) };
+    let h1 = hypot(3.0, 4.0);
+    assert!((h1 - 5.0).abs() < 1e-12);
+    let h2 = hypot(5.0, 12.0);
+    assert!((h2 - 13.0).abs() < 1e-12);
+}
+
+#[test]
+fn slice_pointer_sum() {
+    let mut fb = Function::builder(
+        "sum_slice",
+        Signature::new(vec![Type::Ptr, Type::I64], Type::I64),
+    );
+    let ptr = fb.param(0);
+    let len = fb.param(1);
+    let v_i = fb.declare_var(Type::I64);
+    let v_acc = fb.declare_var(Type::I64);
+    let zero = fb.iconst(Type::I64, 0);
+    fb.def_var(v_i, zero);
+    fb.def_var(v_acc, zero);
+
+    let hdr = fb.create_block();
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    fb.jump(hdr);
+
+    fb.switch_to_block(hdr);
+    let i = fb.use_var(v_i);
+    let cond = fb.icmp_slt(i, len);
+    fb.br_if(cond, body, exit);
+
+    fb.switch_to_block(body);
+    let eight = fb.iconst(Type::I64, 8);
+    let byte_off = fb.mul(i, eight);
+    let elem_ptr = fb.ptr_add(ptr, byte_off);
+    let elem = fb.load(Type::I64, elem_ptr, 0);
+    let acc = fb.use_var(v_acc);
+    let next_acc = fb.add(acc, elem);
+    let one = fb.iconst(Type::I64, 1);
+    let next_i = fb.add(i, one);
+    fb.def_var(v_acc, next_acc);
+    fb.def_var(v_i, next_i);
+    fb.jump(hdr);
+
+    fb.switch_to_block(exit);
+    let out = fb.use_var(v_acc);
+    fb.ret(out);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let sum_slice: extern "C" fn(*const i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("sum_slice").unwrap()) };
+    let data: [i64; 6] = [10, 20, 30, 40, 50, -8];
+    assert_eq!(sum_slice(data.as_ptr(), data.len() as i64), 142);
+}
+
+#[test]
+fn stack_slot_read_write() {
+    let mut fb = Function::builder(
+        "swap_sum",
+        Signature::new(vec![Type::I64, Type::I64], Type::I64),
+    );
+    let slot = fb.create_stack_slot(16, 8);
+    let base = fb.stack_addr(slot);
+    fb.store(fb.param(0), base, 0);
+    fb.store(fb.param(1), base, 8);
+    let a = fb.load(Type::I64, base, 0);
+    let b = fb.load(Type::I64, base, 8);
+    let two = fb.iconst(Type::I64, 2);
+    let b2 = fb.mul(b, two);
+    let res = fb.add(a, b2);
+    fb.ret(res);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let f: extern "C" fn(i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("swap_sum").unwrap()) };
+    assert_eq!(f(10, 16), 42);
+}
+
+extern "C" fn host_mul_add(a: i64, b: i64, c: i64) -> i64 {
+    a * b + c
+}
+
+#[test]
+fn host_extern_callback() {
+    let host_sig = Signature::new(vec![Type::I64, Type::I64, Type::I64], Type::I64);
+    let mut fb = Function::builder(
+        "call_host",
+        Signature::new(vec![Type::I64, Type::I64], Type::I64),
+    );
+    let ten = fb.iconst(Type::I64, 10);
+    let r = fb
+        .call_extern("host_mul_add", &host_sig, &[fb.param(0), fb.param(1), ten])
+        .unwrap();
+    let one = fb.iconst(Type::I64, 1);
+    let out = fb.add(r, one);
+    fb.ret(out);
+
+    let mut jit = JitModule::new();
+    jit.define_extern("host_mul_add", host_mul_add as usize);
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let call_host: extern "C" fn(i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("call_host").unwrap()) };
+    assert_eq!(call_host(6, 5), 41);
+}
+
+#[test]
+fn indirect_fn_ptr_call() {
+    let cb_sig = Signature::new(vec![Type::I64, Type::I64, Type::I64], Type::I64);
+    let mut fb = Function::builder(
+        "apply_cb",
+        Signature::new(vec![Type::Ptr, Type::I64, Type::I64], Type::I64),
+    );
+    let seven = fb.iconst(Type::I64, 7);
+    let r = fb
+        .call_indirect(fb.param(0), &cb_sig, &[fb.param(1), fb.param(2), seven])
+        .unwrap();
+    fb.ret(r);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let apply_cb: extern "C" fn(usize, i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("apply_cb").unwrap()) };
+    assert_eq!(apply_cb(host_mul_add as usize, 5, 7), 42);
+}
+
+#[test]
+fn multi_function_module() {
+    let mut h = Function::builder("square", Signature::new(vec![Type::I64], Type::I64));
+    let x = h.param(0);
+    let sq = h.mul(x, x);
+    h.ret(sq);
+
+    let mut e = Function::builder(
+        "sum_squares",
+        Signature::new(vec![Type::I64, Type::I64], Type::I64),
+    );
+    let s1 = e.call("square", &[e.param(0)], Type::I64).unwrap();
+    let s2 = e.call("square", &[e.param(1)], Type::I64).unwrap();
+    let total = e.add(s1, s2);
+    e.ret(total);
+
+    let mut jit = JitModule::new();
+    jit.define_function(h.build());
+    jit.define_function(e.build());
+    let code = jit.finalize().unwrap();
+    let sum_sq: extern "C" fn(i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("sum_squares").unwrap()) };
+    assert_eq!(sum_sq(3, 4), 25);
+    assert_eq!(sum_sq(5, 12), 169);
+}
+
+#[test]
+fn many_args_stack_spill() {
+    let mut params = Vec::new();
+    for _ in 0..10 {
+        params.push(Type::I64);
+    }
+    let mut fb = Function::builder("sum10", Signature::new(params, Type::I64));
+    let mut acc = fb.param(0);
+    for i in 1..10 {
+        acc = fb.add(acc, fb.param(i));
+    }
+    fb.ret(acc);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let sum10: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("sum10").unwrap()) };
+    assert_eq!(sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 55);
+}
+
+#[test]
+fn static_rodata_and_rwdata() {
+    let mut fb = Function::builder("bump_counter", Signature::new(Vec::new(), Type::I64));
+    let ro_ptr = fb.symbol_addr("step_const");
+    let step = fb.load(Type::I64, ro_ptr, 0);
+    let rw_ptr = fb.symbol_addr("counter");
+    let cur = fb.load(Type::I64, rw_ptr, 0);
+    let next = fb.add(cur, step);
+    fb.store(next, rw_ptr, 0);
+    fb.ret(next);
+
+    let mut jit = JitModule::new();
+    jit.define_rodata("step_const", &7i64.to_le_bytes(), 8);
+    jit.define_data("counter", &100i64.to_le_bytes(), 8);
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let bump: extern "C" fn() -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("bump_counter").unwrap()) };
+    assert_eq!(bump(), 107);
+    assert_eq!(bump(), 114);
+    assert_eq!(bump(), 121);
+}
+
+extern "C" fn host_add_into(ptr: *mut i64, delta: i64) {
+    unsafe {
+        *ptr += delta;
+    }
+}
+
+#[test]
+fn void_direct_and_extern_calls() {
+    // Internal void helper: `*ptr += 10`.
+    let mut helper = Function::builder("add_ten", Signature::new(vec![Type::Ptr], Type::Void));
+    let p = helper.param(0);
+    let cur = helper.load(Type::I64, p, 0);
+    let ten = helper.iconst(Type::I64, 10);
+    let next = helper.add(cur, ten);
+    helper.store(next, p, 0);
+    helper.ret_void();
+
+    // Entry void function calling both internal void helper and host extern void fn.
+    let ext_sig = Signature::new(vec![Type::Ptr, Type::I64], Type::Void);
+    let mut entry = Function::builder(
+        "run_voids",
+        Signature::new(vec![Type::Ptr, Type::I64], Type::Void),
+    );
+    let ep = entry.param(0);
+    let delta = entry.param(1);
+    assert!(entry.call("add_ten", &[ep], Type::Void).is_none());
+    assert!(entry.call_extern("host_add_into", &ext_sig, &[ep, delta]).is_none());
+    entry.ret_void();
+
+    let mut jit = JitModule::new();
+    jit.define_extern_fn("host_add_into", host_add_into as usize);
+    jit.define_function(helper.build());
+    jit.define_function(entry.build());
+    let code = jit.finalize().unwrap();
+    let run_voids: extern "C" fn(*mut i64, i64) =
+        unsafe { std::mem::transmute(code.get_fn_ptr("run_voids").unwrap()) };
+
+    let mut val: i64 = 5;
+    run_voids(&mut val as *mut i64, 27);
+    assert_eq!(val, 42);
+}
+
+#[test]
+fn f32_arithmetic_and_conv() {
+    let mut fb = Function::builder(
+        "f32_mix",
+        Signature::new(vec![Type::F32, Type::F32], Type::F32),
+    );
+    let a = fb.param(0);
+    let b = fb.param(1);
+    let a64 = fb.float_conv(a, Type::F64);
+    let b64 = fb.float_conv(b, Type::F64);
+    let two = fb.f64const(2.0);
+    let prod = fb.fmul(a64, two);
+    let sum = fb.fadd(prod, b64);
+    let out = fb.float_conv(sum, Type::F32);
+    fb.ret(out);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let f32_mix: extern "C" fn(f32, f32) -> f32 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("f32_mix").unwrap()) };
+    let r = f32_mix(1.5, 0.25);
+    assert!((r - 3.25).abs() < 1e-6);
+}
+
+#[test]
+fn bit_ops_and_select() {
+    let mut fb = Function::builder(
+        "bit_ops",
+        Signature::new(vec![Type::I64, Type::I64], Type::I64),
+    );
+    let x = fb.param(0);
+    let op = fb.param(1);
+    let c0 = fb.iconst(Type::I64, 0);
+    let c1 = fb.iconst(Type::I64, 1);
+    let c2 = fb.iconst(Type::I64, 2);
+
+    let v_ctz = fb.ctz(x);
+    let v_clz = fb.clz(x);
+    let v_bswap = fb.bswap(x);
+    let v_rotl = fb.rotl(x, 8);
+
+    let is0 = fb.icmp_eq(op, c0);
+    let is1 = fb.icmp_eq(op, c1);
+    let is2 = fb.icmp_eq(op, c2);
+    let r23 = fb.select(is2, v_bswap, v_rotl);
+    let r123 = fb.select(is1, v_clz, r23);
+    let res = fb.select(is0, v_ctz, r123);
+    fb.ret(res);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let bit_ops: extern "C" fn(i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("bit_ops").unwrap()) };
+
+    assert_eq!(bit_ops(0x80, 0), 7); // ctz(0x80) == 7
+    assert_eq!(bit_ops(0x80, 1), 56); // clz(0x80) == 56
+    assert_eq!(
+        bit_ops(0x0102030405060708, 2),
+        0x0807060504030201
+    ); // bswap
+    assert_eq!(
+        bit_ops(0x1200000000000034, 3),
+        0x0000000000003412
+    ); // rotl 8
+}
+
+#[test]
+fn signed_div_rem_and_narrow_cmp() {
+    let mut fb = Function::builder(
+        "div_rem_cmp",
+        Signature::new(vec![Type::I64, Type::I64], Type::I64),
+    );
+    let a = fb.param(0);
+    let b = fb.param(1);
+    let q = fb.sdiv(a, b);
+    let r = fb.srem(a, b);
+    let a8 = fb.trunc(a, Type::I8);
+    let b8 = fb.trunc(b, Type::I8);
+    let lt = fb.icmp_slt(a8, b8);
+    let c1000 = fb.iconst(Type::I64, 1000);
+    let c0 = fb.iconst(Type::I64, 0);
+    let bonus = fb.select(lt, c1000, c0);
+    let qr = fb.add(q, r);
+    let out = fb.add(qr, bonus);
+    fb.ret(out);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let f: extern "C" fn(i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("div_rem_cmp").unwrap()) };
+    // -23 / 5 = -4, -23 % 5 = -3, (-23 as i8) < (5 as i8) -> +1000 => 993
+    assert_eq!(f(-23, 5), 993);
+    // 23 / 5 = 4, 23 % 5 = 3, 23 < 5 is false -> +0 => 7
+    assert_eq!(f(23, 5), 7);
+}
+
+#[test]
+fn atomic_ops_on_host_memory() {
+    let mut fb = Function::builder(
+        "atomic_test",
+        Signature::new(vec![Type::Ptr, Type::I64], Type::I64),
+    );
+    let p = fb.param(0);
+    let delta = fb.param(1);
+    let old = fb.atomic_add(Type::I64, p, delta);
+    let cur = fb.atomic_load(Type::I64, p);
+    let target = fb.iconst(Type::I64, 99);
+    let swapped = fb.atomic_cas(p, cur, target);
+    let one = fb.iconst(Type::I64, 1);
+    let zero = fb.iconst(Type::I64, 0);
+    let s = fb.select(swapped, one, zero);
+    let out = fb.add(old, s);
+    fb.ret(out);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let f: extern "C" fn(*mut i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("atomic_test").unwrap()) };
+
+    let mut cell: i64 = 41;
+    let r = f(&mut cell as *mut i64, 10);
+    assert_eq!(r, 42); // old (41) + swapped (1)
+    assert_eq!(cell, 99);
+}
+
+#[test]
+fn host_data_ptr_constant() {
+    let mut host_val: i64 = 123;
+    let addr = (&mut host_val as *mut i64) as usize;
+
+    let mut fb = Function::builder("bump_host", Signature::new(Vec::new(), Type::I64));
+    let ptr = fb.iconst(Type::Ptr, addr as i64);
+    let cur = fb.load(Type::I64, ptr, 0);
+    let one = fb.iconst(Type::I64, 1);
+    let next = fb.add(cur, one);
+    fb.store(next, ptr, 0);
+    fb.ret(next);
+
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let bump: extern "C" fn() -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("bump_host").unwrap()) };
+    assert_eq!(bump(), 124);
+    assert_eq!(host_val, 124);
+}

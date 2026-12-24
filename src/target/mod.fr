@@ -1,0 +1,9 @@
+//! Target machine abstractions, ABI descriptors, block layout, and
+//! architecture-specific code emitters (`amd64`, `arm64`, `wasm`).
+
+pub mod abi;
+pub mod amd64;
+pub mod arm64;
+pub mod blocklayout;
+pub mod machine;
+pub mod wasm;

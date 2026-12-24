@@ -1,0 +1,160 @@
+#![cfg(feature = "aot")]
+//! End-to-end integration tests for AOT native executable emission and
+//! cross-target linking.
+
+use codegen::{AotModule, Function, Signature, Target, Type};
+
+fn build_fib_func(name: &str) -> Function {
+    let mut fb = Function::builder(name, Signature::new(vec![Type::I64], Type::I64));
+    let n = fb.param(0);
+    let two = fb.iconst(Type::I64, 2);
+    let is_base = fb.icmp_slt(n, two);
+
+    let base_blk = fb.create_block();
+    let rec_blk = fb.create_block();
+    fb.br_if(is_base, base_blk, rec_blk);
+
+    fb.switch_to_block(base_blk);
+    fb.ret(n);
+
+    fb.switch_to_block(rec_blk);
+    let one = fb.iconst(Type::I64, 1);
+    let n1 = fb.sub(n, one);
+    let n2 = fb.sub(n, two);
+    let f1 = fb.call(name, &[n1], Type::I64).unwrap();
+    let f2 = fb.call(name, &[n2], Type::I64).unwrap();
+    let sum = fb.add(f1, f2);
+    fb.ret(sum);
+
+    fb.build()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn chmod_x(path: &std::path::Path) {
+    let _ = std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(path)
+        .status()
+        .await;
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn chmod_x(_path: &std::path::Path) {}
+
+#[test]
+fn standalone_executable() {
+    let target = Target::host();
+    if !target.is_macos() && !target.is_linux() && !target.is_windows() {
+        return;
+    }
+
+    // Build `main() -> i32 { return (fib(10) - 13) as i32; }` -> exit code 42.
+    let mut m = Function::builder("main", Signature::new(Vec::new(), Type::I32));
+    let ten = m.iconst(Type::I64, 10);
+    let f10 = m.call("fib", &[ten], Type::I64).unwrap();
+    let thirteen = m.iconst(Type::I64, 13);
+    let diff = m.sub(f10, thirteen);
+    let rc = m.trunc(diff, Type::I32);
+    m.ret(rc);
+
+    let mut aot = AotModule::new(target);
+    aot.define_function(build_fib_func("fib"));
+    aot.define_function(m.build());
+    let exe_bytes = aot.link_executable("codegen_aot_test").unwrap();
+
+    let path = std::env::temp_dir().join("fero_codegen_aot_test_bin");
+    std::fs::write(&path, exe_bytes.as_slice()).unwrap();
+
+    let code = std::task::block_on(async {
+        chmod_x(&path).await;
+        std::process::Command::new(&path)
+            .status()
+            .await
+            .unwrap()
+            .code()
+    });
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(code, Some(42));
+}
+
+#[test]
+fn cross_compile_elf_and_pe() {
+    let build_main = || {
+        let mut m = Function::builder("main", Signature::new(Vec::new(), Type::I32));
+        let v = m.iconst(Type::I32, 0);
+        m.ret(v);
+        m.build()
+    };
+
+    // Linux ELF x86-64
+    let mut elf_mod = AotModule::new(Target::linux_x64());
+    elf_mod.define_function(build_main());
+    let elf_bin = elf_mod.link_executable("test_elf").unwrap();
+    assert!(elf_bin.len() > 64);
+    assert_eq!(&elf_bin[0..4], &[0x7f, b'E', b'L', b'F']);
+
+    // Linux ELF arm64
+    let mut elf_arm = AotModule::new(Target::linux_arm64());
+    elf_arm.define_function(build_main());
+    let elf_arm_bin = elf_arm.link_executable("test_elf_arm64").unwrap();
+    assert!(elf_arm_bin.len() > 64);
+    assert_eq!(&elf_arm_bin[0..4], &[0x7f, b'E', b'L', b'F']);
+
+    // Windows PE x86-64
+    let mut pe_mod = AotModule::new(Target::windows_x64());
+    pe_mod.define_function(build_main());
+    let pe_bin = pe_mod.link_executable("test_pe").unwrap();
+    assert!(pe_bin.len() > 64);
+    assert_eq!(&pe_bin[0..2], &[b'M', b'Z']);
+}
+
+#[test]
+fn custom_entry_and_multi_object_merge() {
+    let target = Target::host();
+    if !target.is_macos() && !target.is_linux() && !target.is_windows() {
+        return;
+    }
+
+    // Module A: defines `fib`.
+    let mut mod_a = AotModule::new(target.clone());
+    mod_a.define_function(build_fib_func("fib"));
+
+    // Module B: defines custom entry `app_start` calling `fib`.
+    let mut start = Function::builder("app_start", Signature::new(Vec::new(), Type::I32));
+    let eight = start.iconst(Type::I64, 8);
+    let f8 = start.call("fib", &[eight], Type::I64).unwrap(); // fib(8) == 21
+    let rc = start.trunc(f8, Type::I32);
+    start.ret(rc);
+
+    let mut mod_b = AotModule::new(target.clone());
+    mod_b.set_entry_symbol("app_start");
+    mod_b.define_function(start.build());
+
+    let exe_bytes = codegen::arena::scope(|| {
+        let oa = mod_a.emit_object().unwrap();
+        let ob = mod_b.emit_object().unwrap();
+        let parts = vec![oa, ob];
+        let merged = codegen::merge::merge(&parts).unwrap();
+        if target.is_macos() {
+            codegen::link::macho::link(merged.r(), "codegen_merge_test").unwrap()
+        } else if target.is_linux() {
+            codegen::link::elf::link(merged.r()).unwrap()
+        } else {
+            codegen::link::pe::link(merged.r()).unwrap()
+        }
+    });
+
+    let path = std::env::temp_dir().join("fero_codegen_merge_test_bin");
+    std::fs::write(&path, exe_bytes.as_slice()).unwrap();
+
+    let code = std::task::block_on(async {
+        chmod_x(&path).await;
+        std::process::Command::new(&path)
+            .status()
+            .await
+            .unwrap()
+            .code()
+    });
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(code, Some(21));
+}

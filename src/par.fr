@@ -1,0 +1,71 @@
+//! Lightweight parallel `for` loop with scoped arena propagation.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Runs `f(i)` for `i` in `0..n`, splitting into chunks of size `chunk` across
+/// available CPU threads (runs inline when `n <= chunk` or on single-core/wasm).
+pub(crate) fn par_for<F: Fn(usize) + Sync>(n: usize, chunk: usize, f: F) {
+    let ch = if chunk == 0 { 1 } else { chunk };
+    if n <= ch {
+        let mut i = 0usize;
+        while i < n {
+            f(i);
+            i += 1;
+        }
+        return;
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, |p| p.get());
+    let tasks = (n + ch - 1) / ch;
+    let workers = if cpus < tasks { cpus } else { tasks };
+    if workers <= 1 {
+        let mut i = 0usize;
+        while i < n {
+            f(i);
+            i += 1;
+        }
+        return;
+    }
+    let next = Arc::new(AtomicUsize::new(0));
+    let scope = crate::arena::current_scope();
+    let f_ptr = (&f as *const F) as usize;
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(workers - 1);
+    let mut w = 1usize;
+    while w < workers {
+        let next_w = next.clone();
+        handles.push(std::thread::spawn(move || {
+            let _sg = crate::arena::enter_worker_scope(scope);
+            let fp = unsafe { &*(f_ptr as *const F) };
+            loop {
+                let start = next_w.fetch_add(ch, Ordering::Relaxed);
+                if start >= n {
+                    break;
+                }
+                let end = if start + ch < n { start + ch } else { n };
+                let mut i = start;
+                while i < end {
+                    fp(i);
+                    i += 1;
+                }
+            }
+        }));
+        w += 1;
+    }
+    loop {
+        let start = next.fetch_add(ch, Ordering::Relaxed);
+        if start >= n {
+            break;
+        }
+        let end = if start + ch < n { start + ch } else { n };
+        let mut i = start;
+        while i < end {
+            f(i);
+            i += 1;
+        }
+    }
+    for h in handles.into_iter() {
+        let _ = h.join();
+    }
+}
