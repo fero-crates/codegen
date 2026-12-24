@@ -2,8 +2,8 @@
 //! target machines, and frontends.
 
 use crate::{
+    mach::machine::{CArg, CRet, Reg, c_ret_none},
     ssa::{self, Ty},
-    target::machine::{CArg, CRet, Reg, c_ret_none},
 };
 
 /// How a value is held: not at all (zero-sized), in one or two words, or in

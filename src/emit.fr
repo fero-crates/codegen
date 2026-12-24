@@ -5,19 +5,19 @@
 //! [`crate::obj::Object`] with:
 //! - Fast internal register entry (`<name>.r`) for direct intra-module calls
 //! - Stack entry (`<name>.s`)
-//! - Native C-ABI entry (`<name>`) via [`crate::target::machine::Machine::c_callback`]
+//! - Native C-ABI entry (`<name>`) via [`crate::mach::machine::Machine::c_callback`]
 
 use std::boxed::Box;
 
 use crate::{
     arena::{Mut, alloc_mut},
     builder::{Function, InstKind, Signature, Target, Term, Type},
-    obj::{self, Object},
-    ssa,
-    target::{
+    mach::{
         abi, amd64, arm64, blocklayout,
         machine::{self, CArg, CCallback, CRet, Cond, Label, Machine, Reg, TargetInfo},
     },
+    obj::{self, Object},
+    ssa,
 };
 
 /// Result of compiling a single function into object code and metadata.
@@ -772,7 +772,6 @@ impl<'a> Emitter<'a> {
         }
         ssa::deadcode(sf);
         let mut fused = ssa::prep::fuse_compares(sf);
-
 
         let mut callee = machine::reg_range(machine::S0, ti.num_saved);
         callee.push(machine::GREG);

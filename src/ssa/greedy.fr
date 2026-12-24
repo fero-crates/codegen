@@ -429,7 +429,7 @@ fn new_ra(f: Mut<Func>, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>, orde
             if let Aux::Call(d) = &v.aux {
                 for k in 0..d.slots.len() {
                     let sl = &d.slots[k];
-                    if sl.kind != crate::target::abi::S_REG || k >= v.args.len() {
+                    if sl.kind != crate::mach::abi::S_REG || k >= v.args.len() {
                         continue;
                     }
                     let arg_id = orig_of(f, v.args[k]) as usize;

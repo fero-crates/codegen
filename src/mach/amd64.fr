@@ -19,8 +19,8 @@ use crate::{
     enc::amd64::{
         self as e, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
     },
+    mach::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
     obj::{self, Reloc},
-    target::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
 };
 
 /// A general purpose register (0-15) or an XMM register.

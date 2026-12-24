@@ -5,7 +5,7 @@
 //!
 //! - **High-Level IR & AOT/JIT API** (`aot` / `jit` features): [`FunctionBuilder`], [`Function`],
 //!   [`Signature`], [`Type`], [`Target`], [`AotModule`], and [`jit::JitModule`]
-//! - **SSA IR, Optimizer & Register Allocator** (`ssa` feature): [`ssa`], [`target`]
+//! - **SSA IR, Optimizer & Register Allocator** (`ssa` feature): [`ssa`], [`mach`]
 //! - **Native Linkers** (`link` feature): Mach-O, ELF, PE/COFF, and WebAssembly
 //! - **Encoders, Assemblers & Object Model**: [`enc`], [`asm`], [`obj`], [`dwarf`], [`merge`]
 //!
@@ -38,9 +38,9 @@ pub(crate) mod sha256;
 #[cfg(feature = "link")]
 pub mod link;
 #[cfg(feature = "ssa")]
-pub mod ssa;
+pub mod mach;
 #[cfg(feature = "ssa")]
-pub mod target;
+pub mod ssa;
 
 #[cfg(any(feature = "aot", feature = "jit"))]
 mod builder;

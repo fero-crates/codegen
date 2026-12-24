@@ -5,8 +5,8 @@
 use crate::{
     arena::{Mut, alloc_mut},
     enc::arm64 as e,
+    mach::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
     obj::{self, Reloc},
-    target::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
 };
 
 /// A general purpose or floating point register number. 31 is SP or XZR

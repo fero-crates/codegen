@@ -551,7 +551,7 @@ pub enum Aux {
     /// Opaque frontend constant ID (used by CSE and emitter side-tables).
     Cnst(u32),
     /// A call's descriptor: its arguments' slots, its result, its callee.
-    Call(Mut<crate::target::abi::CallDesc>),
+    Call(Mut<crate::mach::abi::CallDesc>),
     Str(String),
 }
 
