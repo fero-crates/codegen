@@ -5,7 +5,7 @@ description = "Zero-dependency native code generation library: SSA IR, optimizer
 license = "MIT"
 repository = "https://github.com/fero-crates/codegen"
 authors = ["Fero Contributors"]
-categories = ["compilers", "development-tools"]
+categories = ["development-tools"]
 keywords = ["codegen", "ssa", "compiler", "jit", "assembler"]
 
 [dependencies]
