@@ -48,7 +48,7 @@ pub const WASM_CALL: RelocKind = 9;
 /// (data) or PC (code: function index << 16 | block).
 pub const WASM_ADDR: RelocKind = 10;
 /// wasm: an i64.const padded to 10 bytes holding a block: the PC of that
-/// block of the function the reloc is in (sym is _fero_self).
+/// block of the function the reloc is in.
 pub const WASM_SELFPC: RelocKind = 11;
 /// wasm: a call's function index padded to 5 bytes, an import: sym is
 /// name#signature (crate::backend::wasm's call_c).
@@ -119,34 +119,9 @@ pub struct InlNode {
     pub line: u32,
 }
 
-/// Per-function incremental codegen metadata stored in `ferolib5`.
-#[derive(Clone)]
-pub struct IncFuncMeta {
-    pub sym: String,
-    pub hash: u64,
-    pub hash2: u64,
-    pub start_line: u32,
-    pub code_len: u32,
-    /// True if machine code embeds a literal source line immediate (e.g.
-    /// bounds-check / panic stub), requiring re-codegen when shifted.
-    pub has_code_line: bool,
-    pub file: String,
-}
-
-/// Source location metadata stored in `ferolib5` for incremental `FuncOut`
-/// reconstruction without target-dependent struct decoding.
-#[derive(Clone)]
-pub struct IncLocMeta {
-    pub sym: String,
-    pub file: String,
-    pub line: i64,
-    pub col: i64,
-    pub args: String,
-}
-
 /// The contents of an object file.
 pub struct Object {
-    /// "arm64" or "amd64".
+    /// "arm64", "amd64", or "wasm32".
     pub arch: String,
     pub sects: Vec<Vec<u8>>,
     /// log2 of each section's alignment.
@@ -158,8 +133,7 @@ pub struct Object {
     pub names: Vec<String>,
     pub ids: HashMap<String, u32>,
     pub undef: HashMap<String, bool>,
-    /// The library of an undefined symbol from `#[link]` ("kind:name"; none:
-    /// the system C library).
+    /// The library of an undefined symbol ("kind:name"; none: the system C library).
     pub libs: HashMap<String, String>,
     /// Debug information (debug builds): the line table and functions.
     pub lines: Vec<Line>,
@@ -170,18 +144,9 @@ pub struct Object {
     /// amd64: each function with a frame (offset, size, where its prologue
     /// pushes the frame pointer), for Windows' unwind tables.
     pub frames: Vec<(u64, u64, u64)>,
-    /// Pre-indexed lazy object loaded from `libcache` (`ferolib5`); when set,
-    /// `merge::merge` reads only reachable atoms directly from its raw buffer.
+    /// Optional pre-indexed lazy object; when set, `merge::merge` reads only
+    /// reachable atoms directly from its raw buffer.
     pub pre: Option<Mut<crate::lazylib::LazyLib>>,
-    /// Optional function-level incremental metadata written to the tail of
-    /// `ferolib5` (ignored by `merge::merge`).
-    pub inc_dwarf: bool,
-    pub inc_funcs: Vec<IncFuncMeta>,
-    pub inc_locs: Vec<IncLocMeta>,
-    /// Frontend incremental signature fingerprint and per-function body hashes.
-    pub fe_sig_hash: String,
-    pub fe_has_warnings: bool,
-    pub fe_bodies: Vec<(String, u64)>,
 }
 
 /// An empty object for arch.
@@ -217,12 +182,6 @@ pub fn new_object(arch: &str) -> Mut<Object> {
         funcs: Vec::new(),
         frames: Vec::new(),
         pre: None,
-        inc_dwarf: false,
-        inc_funcs: Vec::new(),
-        inc_locs: Vec::new(),
-        fe_sig_hash: String::new(),
-        fe_has_warnings: false,
-        fe_bodies: Vec::new(),
     })
 }
 

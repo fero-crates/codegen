@@ -1613,7 +1613,7 @@ impl Machine for Arm64 {
         a.str(8, X16, XFP, 0);
         // On C's stack: x19 keeps it.
         a.mov_sp(19, XSP);
-        let res = cb.fero_args_size;
+        let res = cb.stack_args_size;
         let ret_slot = if cb.cret.kind == lm::CR_NONE || cb.cret.kind == lm::CR_INDIRECT {
             0
         } else {

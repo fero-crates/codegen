@@ -116,9 +116,45 @@ fn read_uleb(b: &[u8], at: usize) -> (u64, usize) {
     }
 }
 
-/// Links o into a module.
+/// Options configuring WebAssembly entry and runtime symbols for [`link_with`].
+#[derive(Clone, Debug)]
+pub struct WasmLinkOptions {
+    /// Entry function symbol invoked by the exported `run`/`resume` loop (default `"main"`).
+    pub entry_sym: String,
+    /// Optional global data symbol storing `argc` (default `None`).
+    pub argc_sym: Option<String>,
+    /// Optional global data symbol storing `argv` (default `None`).
+    pub argv_sym: Option<String>,
+    /// Optional callback entry symbol invoked by exported `callback()` (default `None`).
+    pub callback_sym: Option<String>,
+    /// Optional synthetic `TEXT`-start symbol treated as offset `0` (default `None`).
+    pub text_base_sym: Option<String>,
+    /// Optional stack-map table symbol whose function offsets are rewritten to Wasm PCs (default
+    /// `None`).
+    pub ftab_sym: Option<String>,
+}
+
+impl Default for WasmLinkOptions {
+    fn default() -> WasmLinkOptions {
+        WasmLinkOptions {
+            entry_sym: "main".to_string(),
+            argc_sym: None,
+            argv_sym: None,
+            callback_sym: None,
+            text_base_sym: None,
+            ftab_sym: None,
+        }
+    }
+}
+
+/// Links `o` into a WebAssembly module using [`WasmLinkOptions::default`].
 pub fn link(o: &Object) -> Result<Vec<u8>, String> {
-    let mut m = new_wasm(o)?;
+    link_with(o, &WasmLinkOptions::default())
+}
+
+/// Links `o` into a WebAssembly module using explicit symbol options.
+pub fn link_with(o: &Object, opts: &WasmLinkOptions) -> Result<Vec<u8>, String> {
+    let mut m = new_wasm(o, opts)?;
     m.lay_out()?;
     m.relocate()?;
     m.stack_maps()?;
@@ -135,6 +171,7 @@ pub fn link(o: &Object) -> Result<Vec<u8>, String> {
 // The linker's state, filled in phase by phase.
 struct Wasm<'a> {
     o: &'a Object,
+    opts: &'a WasmLinkOptions,
     /// TEXT: the functions' code entries.
     code: Vec<u8>,
     /// The defined functions, in text order.
@@ -155,14 +192,15 @@ struct Wasm<'a> {
 
 // The functions (in text order) and the imports: the undefined names calls
 // use (name#signature), in order.
-fn new_wasm<'a>(o: &'a Object) -> Result<Wasm<'a>, String> {
+fn new_wasm<'a>(o: &'a Object, opts: &'a WasmLinkOptions) -> Result<Wasm<'a>, String> {
     let text = o.sects[obj::TEXT].clone();
+    let text_base = opts.text_base_sym.as_deref();
     let mut by_off: Vec<(u64, u32)> = Vec::new();
     for sy in o.syms.iter() {
         if sy.sec != obj::TEXT
             || sy.name.ends_with(".r")
             || sy.name.ends_with(".c")
-            || sy.name == "_fero_text0"
+            || text_base == Some(sy.name.as_str())
         {
             continue;
         }
@@ -205,6 +243,7 @@ fn new_wasm<'a>(o: &'a Object) -> Result<Wasm<'a>, String> {
     }
     Ok(Wasm {
         o,
+        opts,
         code: text,
         funs,
         imports,
@@ -249,9 +288,10 @@ impl<'a> Wasm<'a> {
             self.known.push(false);
         }
         let nimp = self.nimp() as i64;
+        let text_base = self.opts.text_base_sym.as_deref();
         for sy in o.syms.iter() {
             let v = if sy.sec == obj::TEXT {
-                if sy.name == "_fero_text0" {
+                if text_base == Some(sy.name.as_str()) {
                     0
                 } else {
                     let fi = fun_of(&self.funs, sy.off);
@@ -295,7 +335,7 @@ impl<'a> Wasm<'a> {
                 put_sleb_n(code, at, ((nimp + fi) << 16) + add, 10);
                 continue;
             }
-            let v = if sname == "_fero_text0" {
+            let v = if self.opts.text_base_sym.as_deref() == Some(sname.as_str()) {
                 0
             } else if self.known[r.sym as usize] {
                 self.value[r.sym as usize]
@@ -322,7 +362,10 @@ impl<'a> Wasm<'a> {
     // The stack map table: PCs for text offsets.
     fn stack_maps(&mut self) -> Result<(), String> {
         let o = self.o;
-        if let Some(id) = o.ids.get(&"_fero_ftab".to_string()) {
+        let Some(ftab_name) = &self.opts.ftab_sym else {
+            return Ok(());
+        };
+        if let Some(id) = o.ids.get(ftab_name) {
             let mut ftab_off = 0u64;
             for sy in o.syms.iter() {
                 if sy.id == *id {
@@ -485,12 +528,27 @@ impl<'a> Wasm<'a> {
     // The code section: the functions' entries, then run's, resume's and
     // callback's.
     fn code_section(&self, out: &mut Vec<u8>) -> Result<(), String> {
-        let Some(entry) = self.value_of("_fero_entry") else {
-            return Err("wasmlink: no _fero_entry".to_string());
+        let Some(entry) = self.value_of(self.opts.entry_sym.as_str()) else {
+            return Err(format!("wasmlink: no {}", self.opts.entry_sym));
         };
-        let argc = self.value_of("_fero_argc").unwrap_or(0);
-        let argv = self.value_of("_fero_argv").unwrap_or(0);
-        let jscb = self.value_of("_fero_jscb").unwrap_or(0);
+        let argc = self
+            .opts
+            .argc_sym
+            .as_deref()
+            .and_then(|s| self.value_of(s))
+            .unwrap_or(0);
+        let argv = self
+            .opts
+            .argv_sym
+            .as_deref()
+            .and_then(|s| self.value_of(s))
+            .unwrap_or(0);
+        let jscb = self
+            .opts
+            .callback_sym
+            .as_deref()
+            .and_then(|s| self.value_of(s))
+            .unwrap_or(0);
         let mut b: Vec<u8> = Vec::new();
         uleb(&mut b, self.funs.len() as u64 + 3);
         for f in self.funs.iter() {

@@ -1850,7 +1850,7 @@ impl Machine for Amd64 {
         a.store(8, RAX, RBP, 0);
         // On C's stack: rbx keeps it.
         a.mov_rr(RBX, RSP);
-        let res = cb.fero_args_size;
+        let res = cb.stack_args_size;
         let ret_slot = if cb.cret.kind == lm::CR_NONE || cb.cret.kind == lm::CR_INDIRECT {
             0
         } else {

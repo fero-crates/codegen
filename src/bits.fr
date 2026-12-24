@@ -141,12 +141,6 @@ pub fn get_sleb_n(b: &[u8], at: usize, n: usize) -> i64 {
     v
 }
 
-// --- Runtime / merge constants -----------------------------------------------
-
-/// What a crate's initializer calls instead of the initialization of a
-/// static the program does not use (crate::merge).
-pub const INIT_NOP: &'static str = "_fero_init_nop";
-
 // --- SSA value types ---------------------------------------------------------
 
 /// The type of a value: its width and register class, and whether the

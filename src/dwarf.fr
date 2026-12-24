@@ -45,8 +45,21 @@ const FORM_DATA8: u64 = 0x07;
 const FORM_STRING: u64 = 0x08;
 const FORM_SEC_OFFSET: u64 = 0x17;
 
-/// The debug sections for o, whose text section starts at text_addr.
+/// The debug sections for `o`, whose text section starts at `text_addr`,
+/// recording `"codegen"` as the DWARF producer string.
 pub fn sections(o: &Object, text_addr: u64, text_size: u64, comp_dir: &str) -> Sections {
+    sections_with(o, text_addr, text_size, comp_dir, "codegen")
+}
+
+/// The debug sections for `o`, whose text section starts at `text_addr`,
+/// recording `producer` as `DW_AT_producer`.
+pub fn sections_with(
+    o: &Object,
+    text_addr: u64,
+    text_size: u64,
+    comp_dir: &str,
+    producer: &str,
+) -> Sections {
     // .debug_abbrev: 1 = compile unit (with children), 2 = subprogram.
     let mut ab: Vec<u8> = Vec::new();
     put_uleb(&mut ab, 1);
@@ -98,12 +111,12 @@ pub fn sections(o: &Object, text_addr: u64, text_size: u64, comp_dir: &str) -> S
     put32(&mut info, 0); // abbreviations at offset 0
     info.push(8);
     put_uleb(&mut info, 1);
-    put_cstr(&mut info, "fero");
+    put_cstr(&mut info, producer);
     put16(&mut info, 0x0c); // DW_LANG_C99: debuggers show the names as they are
     let main_file = if !o.lines.is_empty() {
         o.files[o.lines[0].file as usize].clone()
     } else {
-        "fero".to_string()
+        producer.to_string()
     };
     put_cstr(&mut info, main_file.as_str());
     put_cstr(&mut info, comp_dir);

@@ -1,27 +1,15 @@
-//! Several objects as one (docs/crates.md): each crate's code is an object
-//! of its own; before linking they become one object, which the linkers
-//! (Mach-O, ELF, PE) take as before.
+//! Several objects merged into one relocatable [`crate::obj::Object`].
 //!
-//! - Each part's sections are cut into atoms, one per symbol (a function with its inner labels, a
-//!   string, a static, a table); the atoms nothing reaches from the program's entry point are left
-//!   out (a crate compiled alone has every function a program might call). -d nostrip keeps them
-//!   all. A static's initialization in a crate's initializer counts as reached only if the static
-//!   is. A vtable's slot (obj::DYN_SLOT) reaches its method's code only if a function reached calls
-//!   that method through dyn (obj::DYN_USE), as Go's linker keeps an itab's methods: the other
-//!   slots are left 0.
-//! - A part's numbered symbols (strings, locations: their names say nothing about what they are)
-//!   are its own: renamed with the part's number. Every other name means the same thing in every
-//!   part (stable names, crate::symbols): defined in several (a generic instance, a type descriptor
-//!   or vtable each part needed), the first part's stays.
-//! - The program-wide tables are made again for the whole: the stack map table (_fero_ftab: its
-//!   entries are offsets from _fero_text0, the start of the text, and from the start of the maps)
-//!   and the range of writable data the collector scans (_fero_data_start to _fero_data_end).
+//! - Each input part's sections are cut into atoms, one per symbol; atoms unreachable from global
+//!   entry symbols are stripped when `MergeOptions::strip` is enabled.
+//! - Numbered part-local symbols (configured via `MergeOptions::part_local_prefixes`) are
+//!   disambiguated per input part. Shared symbols resolve to the first defining part.
+//! - Optional runtime function/stack-map table synthesis is controlled via `MergeOptions::ftab`.
 
 use std::collections::HashMap;
 
 use crate::{
     arena::{Mut, alloc_mut},
-    bits::INIT_NOP,
     lazylib::{LazyLib, NAME_PART_LOCAL, fnv1a_64, rd_u32, rd_u64},
     obj::{self, Object},
 };
@@ -122,15 +110,22 @@ fn fnv1a_u64(h: u64, v: u64) -> u64 {
     fnv1a_u32(h, (v >> 32) as u32)
 }
 
-// Names each part defines for itself that the merged object defines once.
-fn program_wide(name: &str) -> bool {
-    name == "_fero_ftab" || name == "_fero_text0"
+// Names each part defines for itself that the merged object synthesizes once.
+fn program_wide(name: &str, opts: &MergeOptions) -> bool {
+    match &opts.ftab {
+        Some(ft) => name == ft.ftab_sym || name == ft.text_base_sym,
+        None => false,
+    }
 }
 
-// A name numbered by the object that made it (its own, not shared):
-// _fero_strN, _fero_locN.
-fn part_local(name: &str) -> bool {
-    numbered(name, "_fero_str") || numbered(name, "_fero_loc")
+// A name numbered by the object that made it (its own, not shared).
+fn part_local(name: &str, opts: &MergeOptions) -> bool {
+    for pfx in opts.part_local_prefixes.iter() {
+        if numbered(name, pfx.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn numbered(name: &str, prefix: &str) -> bool {
@@ -204,8 +199,18 @@ fn atom_align(st: u64, cap: u64) -> u64 {
     al
 }
 
-fn icf_skip_name(name: &str) -> bool {
-    name == "main" || name == "_main" || name == "fero_main" || name.starts_with("_fero_init")
+fn icf_skip_name(name: &str, opts: &MergeOptions) -> bool {
+    for n in opts.icf_skip_names.iter() {
+        if name == n.as_str() {
+            return true;
+        }
+    }
+    for pfx in opts.icf_skip_prefixes.iter() {
+        if name.starts_with(pfx.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
 // The index of the last of the sorted starts at or before off.
@@ -351,19 +356,21 @@ impl Names {
     }
 }
 
-fn cut(p: Mut<Object>, pi: usize, g: &mut Names) -> Mut<Part> {
+fn cut(p: Mut<Object>, pi: usize, g: &mut Names, opts: &MergeOptions) -> Mut<Part> {
     let mut starts: Vec<Vec<u64>> = Vec::new();
     let mut s = 0;
     while s < obj::NUM_SECTIONS {
         starts.push(Vec::new());
         s += 1;
     }
+    let ftab_name = opts.ftab.as_ref().map(|f| f.ftab_sym.as_str());
     let mut ftab_off = -1i64;
     for sy in p.syms.iter() {
-        if sy.name == "_fero_ftab" {
+        let is_ftab = ftab_name == Some(sy.name.as_str());
+        if is_ftab {
             ftab_off = sy.off as i64;
         }
-        if (program_wide(sy.name.as_str()) && sy.name != "_fero_ftab")
+        if (program_wide(sy.name.as_str(), opts) && !is_ftab)
             || inner_label(sy.name.as_str(), sy.sec)
         {
             continue;
@@ -392,7 +399,7 @@ fn cut(p: Mut<Object>, pi: usize, g: &mut Names) -> Mut<Part> {
     }
     let mut gid: Vec<u32> = Vec::with_capacity(p.names.len());
     for n in p.names.iter() {
-        if part_local(n.as_str()) {
+        if part_local(n.as_str(), opts) {
             gid.push(g.id(format!("{}.p{}", n, pi)));
         } else {
             gid.push(g.id_of(n));
@@ -541,7 +548,7 @@ impl MergeState {
         }
     }
 
-    fn build_def_table(&mut self, parts: &[Mut<Object>], cuts: &[Mut<Part>]) {
+    fn build_def_table(&mut self, parts: &[Mut<Object>], cuts: &[Mut<Part>], opts: &MergeOptions) {
         let mut total_defs = self.g.names.len();
         for c in cuts.iter() {
             if let Some(lib) = c.lazy {
@@ -554,7 +561,7 @@ impl MergeState {
             let c = cuts[pi];
             if c.lazy.is_none() {
                 for sy in parts[pi].syms.iter() {
-                    if program_wide(sy.name.as_str()) {
+                    if program_wide(sy.name.as_str(), opts) {
                         continue;
                     }
                     let id = c.gid[sy.id as usize] as usize;
@@ -756,17 +763,48 @@ impl MergeState {
     }
 }
 
-/// The parts as one object.
-/// Options controlling object merging and dead-code stripping.
-#[derive(Clone, Copy)]
+/// Configuration for synthesizing a merged function/stack-map table during
+/// [`merge_with`].
+#[derive(Clone, Debug)]
+pub struct FtabOptions {
+    /// Symbol defined at the start of merged `TEXT` (referenced by the table header).
+    pub text_base_sym: String,
+    /// Symbol defined for the merged function/stack-map table in `DATA_CONST`.
+    pub ftab_sym: String,
+}
+
+/// Options controlling object merging, dead-code stripping, and ICF.
+#[derive(Clone, Debug)]
 pub struct MergeOptions {
     /// Strip unreachable atoms not reachable from global entry symbols (default: `true`).
     pub strip: bool,
+    /// Numbered symbol prefixes local to each input object (e.g. `foo0`, `foo1`),
+    /// renamed per part during merging (default: empty).
+    pub part_local_prefixes: Vec<String>,
+    /// Exact symbol names excluded from identical code folding (default: `["main", "_main"]`).
+    pub icf_skip_names: Vec<String>,
+    /// Symbol prefixes excluded from identical code folding (default: empty).
+    pub icf_skip_prefixes: Vec<String>,
+    /// Substrings matching eager static symbols that are always kept as GC roots
+    /// (excluding `.i` initializer stubs; default: empty).
+    pub retain_contains: Vec<String>,
+    /// Optional no-op stub symbol substituted for stripped static initializers (default: `None`).
+    pub init_nop_sym: Option<String>,
+    /// Optional function/stack-map table synthesis configuration (default: `None`).
+    pub ftab: Option<FtabOptions>,
 }
 
 impl Default for MergeOptions {
     fn default() -> MergeOptions {
-        MergeOptions { strip: true }
+        MergeOptions {
+            strip: true,
+            part_local_prefixes: Vec::new(),
+            icf_skip_names: vec!["main".to_string(), "_main".to_string()],
+            icf_skip_prefixes: Vec::new(),
+            retain_contains: Vec::new(),
+            init_nop_sym: None,
+            ftab: None,
+        }
     }
 }
 
@@ -798,12 +836,12 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
     while pi < parts.len() {
         match parts[pi].pre {
             Some(lib) => cuts.push(cut_lazy(lib)),
-            None => cuts.push(cut(parts[pi], pi, &mut ms.g)),
+            None => cuts.push(cut(parts[pi], pi, &mut ms.g, opts)),
         }
         pi += 1;
     }
     ms.sync_slots();
-    ms.build_def_table(parts, &cuts);
+    ms.build_def_table(parts, &cuts, opts);
 
     // The atoms reached: from the global symbols (the entry point) and any
     // bytes before a section's first symbol, through relocations.
@@ -871,33 +909,40 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
         }
         pi += 1;
     }
-    // A static's initialization (rtgen::static_init_sym) counts only if
-    // the static is reached: the crate's initializer calls
-    // rtgen::INIT_NOP instead.
-    let nop: i64 = match ms.lookup_shared(&cuts, INIT_NOP) {
-        Some(i) => {
-            let d = ms.resolve_def(i as usize);
-            work.push(d);
-            i as i64
-        }
+    // A static's initialization counts only if the static is reached; stripped
+    // initializer calls are redirected to `opts.init_nop_sym` when configured.
+    let nop: i64 = match &opts.init_nop_sym {
+        Some(sym) => match ms.lookup_shared(&cuts, sym.as_str()) {
+            Some(i) => {
+                let d = ms.resolve_def(i as usize);
+                work.push(d);
+                i as i64
+            }
+            None => -1,
+        },
         None => -1,
     };
-    // The statics #[register] makes (driver::is_registration) in eager parts
-    // are kept whatever uses them: their initialization adds to a registry.
-    let neager = ms.g.names.len();
-    let mut k2 = 0;
-    while k2 < neager {
-        let is_reg = {
-            let n = &ms.g.names[k2];
-            n.contains("__FERO_REGISTER_") && !n.ends_with(".i")
-        };
-        if is_reg {
-            let d = ms.resolve_def(k2);
-            if d.0 >= 0 {
-                work.push(d);
+    // Always retain eager registration statics matching `opts.retain_contains`.
+    if !opts.retain_contains.is_empty() {
+        let neager = ms.g.names.len();
+        let mut k2 = 0;
+        while k2 < neager {
+            let is_reg = {
+                let n = &ms.g.names[k2];
+                !n.ends_with(".i")
+                    && opts
+                        .retain_contains
+                        .iter()
+                        .any(|pat| n.contains(pat.as_str()))
+            };
+            if is_reg {
+                let d = ms.resolve_def(k2);
+                if d.0 >= 0 {
+                    work.push(d);
+                }
             }
+            k2 += 1;
         }
-        k2 += 1;
     }
     // Each eager part's vtable slots: the offset of a slot (in DATA_CONST) and
     // its method's name. Lazy parts query `lib.dyn_slot_of(off)` directly.
@@ -1162,7 +1207,7 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
                             let (s0, s1) = lib.sym_range(obj::TEXT, a);
                             for si in s0..s1 {
                                 let (_, nid, soff, gl) = lib.sym_at(obj::TEXT, si);
-                                if gl || soff != ast || icf_skip_name(lib.name_str(nid)) {
+                                if gl || soff != ast || icf_skip_name(lib.name_str(nid), opts) {
                                     ok = false;
                                     break;
                                 }
@@ -1210,13 +1255,13 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
                         }
                     }
                     for sy in p.syms.iter() {
-                        if sy.sec != obj::TEXT || program_wide(sy.name.as_str()) {
+                        if sy.sec != obj::TEXT || program_wide(sy.name.as_str(), opts) {
                             continue;
                         }
                         let a = find(&c.starts[obj::TEXT], sy.off);
                         if sy.global
                             || sy.off != c.starts[obj::TEXT][a]
-                            || icf_skip_name(sy.name.as_str())
+                            || icf_skip_name(sy.name.as_str(), opts)
                         {
                             el[a] = false;
                         }
@@ -1553,7 +1598,9 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
     }
 
     // 3. Emit TEXT atoms (skipping folded duplicates, aliasing their `to`).
-    o.define("_fero_text0", obj::TEXT, 4, false);
+    if let Some(ft) = &opts.ftab {
+        o.define(ft.text_base_sym.as_str(), obj::TEXT, 4, false);
+    }
     pi = 0;
     while pi < parts.len() {
         let p = parts[pi];
@@ -1583,98 +1630,104 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
         pi += 1;
     }
 
-    // 4. Stack map entries of the non-folded functions reached; the merged
-    // table first in DATA_CONST, then their maps, then the parts' DATA_CONST
-    // and DATA atoms.
-    let mut lazy_ftab: Vec<Vec<(u32, u64, u64, u64, u64, usize)>> = Vec::with_capacity(parts.len());
+    // 4. Optional stack map table for non-folded functions reached; when
+    // `opts.ftab` is set, the merged table goes first in DATA_CONST followed
+    // by its maps, then the parts' DATA_CONST and DATA atoms.
+    let mut lazy_ftab: Vec<Vec<(u32, u64, u64, u64, u64, usize)>> = Vec::new();
+    let mut map_at: Vec<HashMap<u64, u64>> = Vec::new();
     let mut nentries = 0usize;
-    pi = 0;
-    while pi < parts.len() {
-        let c = cuts[pi];
-        match c.lazy {
-            Some(lib) => {
-                let mut list: Vec<(u32, u64, u64, u64, u64, usize)> = Vec::new();
-                let nt = lib.num_atoms[obj::TEXT];
-                for a in 0..nt {
-                    if c.live[obj::TEXT][a] && !folded_text[pi][a] {
-                        let (f0, f1) = lib.ftab_range(a);
-                        for fi in f0..f1 {
-                            let (oi, toff, sz, moff, mend) = lib.ftab_entry_at(fi);
-                            list.push((oi, toff, sz, moff, mend, a));
+    let mut head_len = 0usize;
+    let mut ftab_at: Option<u64> = None;
+    if let Some(ft) = &opts.ftab {
+        lazy_ftab = Vec::with_capacity(parts.len());
+        pi = 0;
+        while pi < parts.len() {
+            let c = cuts[pi];
+            match c.lazy {
+                Some(lib) => {
+                    let mut list: Vec<(u32, u64, u64, u64, u64, usize)> = Vec::new();
+                    let nt = lib.num_atoms[obj::TEXT];
+                    for a in 0..nt {
+                        if c.live[obj::TEXT][a] && !folded_text[pi][a] {
+                            let (f0, f1) = lib.ftab_range(a);
+                            for fi in f0..f1 {
+                                let (oi, toff, sz, moff, mend) = lib.ftab_entry_at(fi);
+                                list.push((oi, toff, sz, moff, mend, a));
+                            }
                         }
                     }
+                    list.sort_by_key(|e| e.0);
+                    nentries += list.len();
+                    lazy_ftab.push(list);
                 }
-                list.sort_by_key(|e| e.0);
-                nentries += list.len();
-                lazy_ftab.push(list);
-            }
-            None => {
-                for e in c.entries.iter() {
-                    let a = find(&c.starts[obj::TEXT], e.0);
-                    if c.live[obj::TEXT][a] && !folded_text[pi][a] {
-                        nentries += 1;
+                None => {
+                    for e in c.entries.iter() {
+                        let a = find(&c.starts[obj::TEXT], e.0);
+                        if c.live[obj::TEXT][a] && !folded_text[pi][a] {
+                            nentries += 1;
+                        }
                     }
+                    lazy_ftab.push(Vec::new());
                 }
-                lazy_ftab.push(Vec::new());
             }
+            pi += 1;
         }
-        pi += 1;
-    }
-    let mut head_len = 24 + 12 * nentries;
-    while head_len % 8 != 0 {
-        head_len += 1;
-    }
-    let ftab_at = o.define("_fero_ftab", obj::DATA_CONST, 8, false);
-    o.zeros(obj::DATA_CONST, head_len as i64);
-    // The maps: per part, each reached function's (until the next map).
-    let mut map_at: Vec<HashMap<u64, u64>> = Vec::with_capacity(parts.len());
-    pi = 0;
-    while pi < parts.len() {
-        let c = cuts[pi];
-        match c.lazy {
-            Some(lib) => {
-                let mut at: HashMap<u64, u64> = HashMap::new();
-                for (_, _, _, moff, mend, _) in lazy_ftab[pi].iter() {
-                    if at.contains_key(moff) {
-                        continue;
-                    }
-                    let sect = &mut o.sects[obj::DATA_CONST];
-                    at.insert(*moff, sect.len() as u64 - head_len as u64);
-                    sect.extend_from_slice(lib.map_slice(*moff, *mend));
-                    align_to(sect, 8);
-                }
-                map_at.push(at);
-            }
-            None => {
-                let dc = &parts[pi].sects[obj::DATA_CONST];
-                let mut mos: Vec<u64> = Vec::new();
-                for e in c.entries.iter() {
-                    mos.push(e.2);
-                }
-                mos.sort();
-                mos.dedup();
-                let mut at: HashMap<u64, u64> = HashMap::new();
-                for e in c.entries.iter() {
-                    let a = find(&c.starts[obj::TEXT], e.0);
-                    if !c.live[obj::TEXT][a] || folded_text[pi][a] || at.contains_key(&e.2) {
-                        continue;
-                    }
-                    let i = find(&mos, e.2);
-                    let from = c.maps + e.2;
-                    let to = if i + 1 < mos.len() {
-                        c.maps + mos[i + 1]
-                    } else {
-                        c.maps_end
-                    };
-                    let sect = &mut o.sects[obj::DATA_CONST];
-                    at.insert(e.2, sect.len() as u64 - head_len as u64);
-                    sect.extend_from_slice(&dc[from as usize..to as usize]);
-                    align_to(sect, 8);
-                }
-                map_at.push(at);
-            }
+        head_len = 24 + 12 * nentries;
+        while head_len % 8 != 0 {
+            head_len += 1;
         }
-        pi += 1;
+        ftab_at = Some(o.define(ft.ftab_sym.as_str(), obj::DATA_CONST, 8, false));
+        o.zeros(obj::DATA_CONST, head_len as i64);
+        // The maps: per part, each reached function's (until the next map).
+        map_at = Vec::with_capacity(parts.len());
+        pi = 0;
+        while pi < parts.len() {
+            let c = cuts[pi];
+            match c.lazy {
+                Some(lib) => {
+                    let mut at: HashMap<u64, u64> = HashMap::new();
+                    for (_, _, _, moff, mend, _) in lazy_ftab[pi].iter() {
+                        if at.contains_key(moff) {
+                            continue;
+                        }
+                        let sect = &mut o.sects[obj::DATA_CONST];
+                        at.insert(*moff, sect.len() as u64 - head_len as u64);
+                        sect.extend_from_slice(lib.map_slice(*moff, *mend));
+                        align_to(sect, 8);
+                    }
+                    map_at.push(at);
+                }
+                None => {
+                    let dc = &parts[pi].sects[obj::DATA_CONST];
+                    let mut mos: Vec<u64> = Vec::new();
+                    for e in c.entries.iter() {
+                        mos.push(e.2);
+                    }
+                    mos.sort();
+                    mos.dedup();
+                    let mut at: HashMap<u64, u64> = HashMap::new();
+                    for e in c.entries.iter() {
+                        let a = find(&c.starts[obj::TEXT], e.0);
+                        if !c.live[obj::TEXT][a] || folded_text[pi][a] || at.contains_key(&e.2) {
+                            continue;
+                        }
+                        let i = find(&mos, e.2);
+                        let from = c.maps + e.2;
+                        let to = if i + 1 < mos.len() {
+                            c.maps + mos[i + 1]
+                        } else {
+                            c.maps_end
+                        };
+                        let sect = &mut o.sects[obj::DATA_CONST];
+                        at.insert(e.2, sect.len() as u64 - head_len as u64);
+                        sect.extend_from_slice(&dc[from as usize..to as usize]);
+                        align_to(sect, 8);
+                    }
+                    map_at.push(at);
+                }
+            }
+            pi += 1;
+        }
     }
     // 5. Emit DATA_CONST and DATA atoms in order, each as aligned as it
     // was in its part (its alignment at most the part's section's). DATA's
@@ -1741,7 +1794,7 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
     // The merged table: [count, text start (relocated), maps offset from
     // the table, 0], the entries (and their functions, for names_part).
     let mut funcs: Vec<(u64, u64)> = Vec::with_capacity(nentries);
-    {
+    if let Some(ft) = &opts.ftab {
         let mut t: Vec<u8> = Vec::new();
         put(&mut t, nentries as u64, 8);
         put(&mut t, 0, 8);
@@ -1790,7 +1843,7 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
         }
         let dc = &mut o.sects[obj::DATA_CONST];
         dc[..t.len()].copy_from_slice(&t);
-        o.reloc(obj::DATA_CONST, 8, obj::ABS64, "_fero_text0");
+        o.reloc(obj::DATA_CONST, 8, obj::ABS64, ft.text_base_sym.as_str());
     }
 
     // Symbols (each name once), relocations and debug information of the
@@ -1897,15 +1950,14 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
     let mut defined: Vec<bool> = Vec::with_capacity(ms.g.names.len());
     let mut used: Vec<bool> = Vec::with_capacity(ms.g.names.len());
     let mut oid: Vec<i64> = Vec::with_capacity(ms.g.names.len());
-    k2 = 0;
+    let mut k2 = 0;
     while k2 < ms.g.names.len() {
         defined.push(false);
         used.push(false);
         oid.push(-1);
         k2 += 1;
     }
-    // Pre-seed oid for program-wide symbols already defined in `o`
-    // (`_fero_text0`, `_fero_ftab`).
+    // Pre-seed oid for any program-wide symbols already defined in `o`.
     for (name, onid) in o.ids.iter() {
         if let Some(id) = ms.existing_gid(&cuts, name) {
             if (id as usize) < oid.len() {
@@ -2053,7 +2105,7 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
             None => {
                 for sy in p.syms.iter() {
                     let id = c.gid[sy.id as usize] as usize;
-                    if program_wide(sy.name.as_str()) || !c.reached(sy.sec, sy.off) {
+                    if program_wide(sy.name.as_str(), opts) || !c.reached(sy.sec, sy.off) {
                         continue;
                     }
                     while defined.len() <= id {
@@ -2241,7 +2293,9 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
             o.ids.insert(n, id);
         }
     }
-    names_part(o, ftab_at, &funcs);
+    if let Some(ft_at) = ftab_at {
+        names_part(o, ft_at, &funcs);
+    }
     Ok(o)
 }
 

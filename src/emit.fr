@@ -976,7 +976,7 @@ impl<'a> Emitter<'a> {
             loc: DUMMY_LOC_SYM.to_string(),
             args: cargs,
             cret: make_c_ret(self.f.sig.ret),
-            fero_args_size: 8 * nparam as i64,
+            stack_args_size: 8 * nparam as i64,
         };
         self.m.c_callback(&cb);
 

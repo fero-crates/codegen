@@ -135,6 +135,10 @@ fn custom_entry_and_multi_object_merge() {
         let ob = mod_b.emit_object().unwrap();
         let parts = vec![oa, ob];
         let merged = codegen::merge::merge(&parts).unwrap();
+        assert!(!merged.ids.contains_key("_fero_text0"));
+        assert!(!merged.ids.contains_key("_fero_ftab"));
+        let dw = codegen::dwarf::sections(merged.r(), 0x1000, 64, ".");
+        assert!(dw.info.windows(8).any(|w| w == b"codegen\0"));
         if target.is_macos() {
             codegen::link::macho::link(merged.r(), "codegen_merge_test").unwrap()
         } else if target.is_linux() {

@@ -69,7 +69,30 @@ struct Blk {
     fixes: Vec<(usize, u8, u64)>,
 }
 
+/// Runtime symbol configuration for the [`Wasm`] machine backend.
+#[derive(Clone, Debug)]
+pub struct WasmConfig {
+    /// Symbol holding `argc` loaded by `entry_args`.
+    pub argc_sym: String,
+    /// Symbol holding `argv` loaded by `entry_args`.
+    pub argv_sym: String,
+    /// Optional symbol prefix routed through internal stack-convention calls
+    /// inside `call_c` instead of WebAssembly imports (empty disables routing).
+    pub internal_call_prefix: String,
+}
+
+impl Default for WasmConfig {
+    fn default() -> WasmConfig {
+        WasmConfig {
+            argc_sym: "__argc".to_string(),
+            argv_sym: "__argv".to_string(),
+            internal_call_prefix: String::new(),
+        }
+    }
+}
+
 pub struct Wasm {
+    cfg: WasmConfig,
     blks: Vec<Blk>,
     labels: Vec<i64>,
     calls: Vec<u64>,
@@ -80,7 +103,12 @@ pub struct Wasm {
 }
 
 pub fn new_machine() -> Mut<Wasm> {
+    new_machine_with(WasmConfig::default())
+}
+
+pub fn new_machine_with(cfg: WasmConfig) -> Mut<Wasm> {
     alloc_mut(Wasm {
+        cfg,
         blks: Vec::new(),
         labels: Vec::new(),
         calls: Vec::new(),
@@ -422,7 +450,7 @@ impl Wasm {
     fn pass_ra(&mut self) {
         self.op(0x42);
         let next = self.blks.len() as i64;
-        self.reloc(obj::WASM_SELFPC, &"_fero_self".to_string(), 10, next);
+        self.reloc(obj::WASM_SELFPC, &"__wasm_self".to_string(), 10, next);
         self.gset(G_RA);
     }
 
@@ -768,7 +796,7 @@ impl Machine for Wasm {
         self.gset(G_DEPTH);
         self.op(0x42);
         let next = self.blks.len() as i64;
-        self.reloc(obj::WASM_SELFPC, &"_fero_self".to_string(), 10, next);
+        self.reloc(obj::WASM_SELFPC, &"__wasm_self".to_string(), 10, next);
         self.gset(G_TARGET);
         self.i64c(0);
         self.gset(G_REASON);
@@ -795,9 +823,11 @@ impl Machine for Wasm {
     }
 
     fn entry_args(&mut self) {
-        self.load_sym(lm::V1, &"_fero_argc".to_string());
+        let argc = self.cfg.argc_sym.clone();
+        let argv = self.cfg.argv_sym.clone();
+        self.load_sym(lm::V1, &argc);
         self.store(8, lm::V1, lm::SP, 0);
-        self.load_sym(lm::V1, &"_fero_argv".to_string());
+        self.load_sym(lm::V1, &argv);
         self.store(8, lm::V1, lm::SP, 8);
     }
 
@@ -1380,7 +1410,9 @@ impl Machine for Wasm {
 
     fn call_c(&mut self, sym: &str, fn_reg: lm::Reg, args: &Vec<CArg>, cret: &lm::CRet) {
         let _ = fn_reg;
-        if sym.starts_with("_fero_") {
+        if !self.cfg.internal_call_prefix.is_empty()
+            && sym.starts_with(self.cfg.internal_call_prefix.as_str())
+        {
             // A runtime routine of this backend: its arguments at SP, its
             // result in G_RV.
             self.call_sym(&sym.to_string());

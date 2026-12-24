@@ -239,17 +239,17 @@ pub fn c_ret_float(f64: bool) -> CRet {
     }
 }
 
-/// The C entry of a fero extern "C" fn (see Machine::c_callback).
+/// The C entry wrapper of a stack-convention callback (see Machine::c_callback).
 #[derive(Clone)]
 pub struct CCallback {
     /// The function (its stack entry) and a location.
     pub sym: String,
     pub loc: String,
-    /// The parameters; each arg's `off` is its offset in Fero's stack-arg area.
+    /// The parameters; each arg's `off` is its offset in the outgoing stack-arg area.
     pub args: Vec<CArg>,
     pub cret: CRet,
-    /// Total byte size of Fero's outgoing stack-arg area (aligned up to 8).
-    pub fero_args_size: i64,
+    /// Total byte size of the outgoing stack-arg area (aligned up to 8).
+    pub stack_args_size: i64,
 }
 
 /// One argument of a C call; its staged bytes live in the outgoing area at
