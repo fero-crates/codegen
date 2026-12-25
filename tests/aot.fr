@@ -100,12 +100,25 @@ fn cross_compile_elf_and_pe() {
     assert!(elf_arm_bin.len() > 64);
     assert_eq!(&elf_arm_bin[0..4], &[0x7f, b'E', b'L', b'F']);
 
-    // Windows PE x86-64
+    // Windows PE x86-64 (default Console subsystem = 3)
     let mut pe_mod = AotModule::new(Target::windows_x64());
     pe_mod.define_function(build_main());
     let pe_bin = pe_mod.link_executable("test_pe").unwrap();
     assert!(pe_bin.len() > 64);
     assert_eq!(&pe_bin[0..2], &[b'M', b'Z']);
+    let pe_off =
+        u32::from_le_bytes([pe_bin[0x3c], pe_bin[0x3d], pe_bin[0x3e], pe_bin[0x3f]]) as usize;
+    assert_eq!(&pe_bin[pe_off..pe_off + 4], b"PE\0\0");
+    let subsys_off = pe_off + 24 + 68;
+    assert_eq!(u16::from_le_bytes([pe_bin[subsys_off], pe_bin[subsys_off + 1]]), 3);
+
+    // Windows PE x86-64 (GUI Windows subsystem = 2)
+    pe_mod.set_windows_subsystem(codegen::link::pe::Subsystem::Windows);
+    let pe_gui = pe_mod.link_executable("test_pe_gui").unwrap();
+    let gui_pe_off =
+        u32::from_le_bytes([pe_gui[0x3c], pe_gui[0x3d], pe_gui[0x3e], pe_gui[0x3f]]) as usize;
+    let gui_sub_off = gui_pe_off + 24 + 68;
+    assert_eq!(u16::from_le_bytes([pe_gui[gui_sub_off], pe_gui[gui_sub_off + 1]]), 2);
 }
 
 #[test]

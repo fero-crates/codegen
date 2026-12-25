@@ -2190,6 +2190,7 @@ pub struct AotModule {
     data: Vec<DataItem>,
     imports: Vec<(String, String)>,
     entry: String,
+    windows_subsystem: crate::link::pe::Subsystem,
 }
 
 #[cfg(feature = "aot")]
@@ -2202,6 +2203,7 @@ impl AotModule {
             data: Vec::new(),
             imports: Vec::new(),
             entry: "main".to_string(),
+            windows_subsystem: crate::link::pe::Subsystem::Console,
         }
     }
 
@@ -2213,6 +2215,12 @@ impl AotModule {
     /// Overrides the entry function name linked as `_main` (macOS) / `main` (ELF/PE).
     pub fn set_entry_symbol(&mut self, name: &str) {
         self.entry = name.to_string();
+    }
+
+    /// Sets the Windows PE subsystem (`Console` by default, or `Windows` for GUI apps
+    /// without a console window). Ignored on non-Windows targets.
+    pub fn set_windows_subsystem(&mut self, subsystem: crate::link::pe::Subsystem) {
+        self.windows_subsystem = subsystem;
     }
 
     /// Declares a dynamic library import (`symbol` resolved from `library`,
@@ -2283,7 +2291,13 @@ impl AotModule {
             } else if self.target.is_linux() {
                 crate::link::elf::link(o.r())
             } else if self.target.is_windows() {
-                crate::link::pe::link(o.r())
+                crate::link::pe::link_with_options(
+                    o.r(),
+                    &crate::link::pe::PeLinkOptions {
+                        linkmap: None,
+                        subsystem: self.windows_subsystem,
+                    },
+                )
             } else {
                 Err(format!(
                     "codegen: executable linking not supported for {}-{}",

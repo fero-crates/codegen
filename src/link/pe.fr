@@ -75,16 +75,66 @@ fn dll_of(name: &str) -> &'static str {
     }
 }
 
-/// Links o (amd64) into an executable.
-pub fn link(o: &Object) -> Result<Vec<u8>, String> {
-    link_with(o, None)
+/// Windows PE/COFF subsystem (`OptionalHeader.Subsystem`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Subsystem {
+    /// Console application (`IMAGE_SUBSYSTEM_WINDOWS_CUI = 3`, default).
+    Console,
+    /// Graphical Windows application without a console window (`IMAGE_SUBSYSTEM_WINDOWS_GUI =
+    /// 2`).
+    Windows,
 }
 
+impl Subsystem {
+    /// Returns the 16-bit PE Optional Header `Subsystem` code.
+    pub fn code(self) -> u16 {
+        match self {
+            Subsystem::Windows => 2,
+            Subsystem::Console => 3,
+        }
+    }
+}
+
+/// Options controlling Windows PE/COFF executable linking.
+#[derive(Clone, Debug)]
+pub struct PeLinkOptions {
+    /// Optional path to write a linker map file.
+    pub linkmap: Option<String>,
+    /// PE Optional Header subsystem (default: [`Subsystem::Console`]).
+    pub subsystem: Subsystem,
+}
+
+impl Default for PeLinkOptions {
+    fn default() -> PeLinkOptions {
+        PeLinkOptions {
+            linkmap: None,
+            subsystem: Subsystem::Console,
+        }
+    }
+}
+
+/// Links `o` (amd64) into a Windows console PE executable.
+pub fn link(o: &Object) -> Result<Vec<u8>, String> {
+    link_with_options(o, &PeLinkOptions::default())
+}
+
+/// Links `o` (amd64) into a Windows console PE executable with an optional map file.
 pub fn link_with(o: &Object, linkmap: Option<&str>) -> Result<Vec<u8>, String> {
+    link_with_options(
+        o,
+        &PeLinkOptions {
+            linkmap: linkmap.map(|s| s.to_string()),
+            subsystem: Subsystem::Console,
+        },
+    )
+}
+
+/// Links `o` (amd64) into a Windows PE executable using explicit [`PeLinkOptions`].
+pub fn link_with_options(o: &Object, opts: &PeLinkOptions) -> Result<Vec<u8>, String> {
     if o.arch != "amd64" {
         return Err("link: Windows executables are x64 only".to_string());
     }
-    let mut p = new_pe(o, linkmap)?;
+    let mut p = new_pe(o, opts)?;
     p.text_and_data();
     p.idata();
     p.unwind();
@@ -101,6 +151,7 @@ pub fn link_with(o: &Object, linkmap: Option<&str>) -> Result<Vec<u8>, String> {
 struct Pe<'a> {
     o: &'a Object,
     linkmap: Option<String>,
+    subsystem: Subsystem,
     /// The imports sorted by DLL, then name.
     imps: l::Imports,
     dll: HashMap<String, String>,
@@ -165,7 +216,7 @@ struct Copy {
 }
 
 // The imports (with the entry point's), sorted by DLL, then name.
-fn new_pe<'a>(o: &'a Object, linkmap: Option<&str>) -> Result<Pe<'a>, String> {
+fn new_pe<'a>(o: &'a Object, opts: &PeLinkOptions) -> Result<Pe<'a>, String> {
     let mut names: Vec<String> = o.undef.keys().map(|k| k.clone()).collect();
     for f in ENTRY_IMPORTS.iter() {
         if !o.undef.contains_key(&f.to_string()) {
@@ -197,7 +248,8 @@ fn new_pe<'a>(o: &'a Object, linkmap: Option<&str>) -> Result<Pe<'a>, String> {
     let syms = l::syms(o, &imps, STUB_SIZE);
     Ok(Pe {
         o,
-        linkmap: linkmap.map(|s| s.to_string()),
+        linkmap: opts.linkmap.clone(),
+        subsystem: opts.subsystem,
         imps,
         dll,
         dlls,
@@ -723,7 +775,7 @@ impl<'a> Pe<'a> {
             put32(b, self.image_size as u32);
             put32(b, self.headers as u32);
             put32(b, 0); // checksum
-            put16(b, 3); // console
+            put16(b, self.subsystem.code()); // subsystem (3 = console, 2 = windows GUI)
             put16(b, 0x8160); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
             put64(b, 0x200000); // stack reserve (the main thread soon leaves it)
             put64(b, 0x1000);
