@@ -94,6 +94,15 @@ impl Default for WasmConfig {
     }
 }
 
+/// Pending comparison operands waiting to be consumed by `branch_if`,
+/// `set_cond`, or `select_reg` without spilling through `L_FA`/`L_FB`.
+#[derive(Clone, Copy)]
+enum PendingCmp {
+    None,
+    Reg(lm::Reg, lm::Reg),
+    Imm(lm::Reg, i64),
+}
+
 pub struct Wasm {
     cfg: WasmConfig,
     blks: Vec<Blk>,
@@ -103,6 +112,8 @@ pub struct Wasm {
     entries: Vec<usize>,
     tag: i64,
     used_g: bool,
+    pending_cmp: PendingCmp,
+    cmp_used: bool,
     err: String,
 }
 
@@ -119,6 +130,8 @@ pub fn new_machine_with(cfg: WasmConfig) -> Mut<Wasm> {
         entries: Vec::new(),
         tag: 0,
         used_g: false,
+        pending_cmp: PendingCmp::None,
+        cmp_used: false,
         err: String::new(),
     })
 }
@@ -200,7 +213,43 @@ impl Wasm {
         sleb(&mut b.code, v);
     }
 
+    fn flush_cmp(&mut self) {
+        let p = self.pending_cmp;
+        let used = self.cmp_used;
+        self.pending_cmp = PendingCmp::None;
+        self.cmp_used = false;
+        if used {
+            return;
+        }
+        match p {
+            PendingCmp::None => {}
+            PendingCmp::Reg(a, b) => {
+                self.get(a);
+                self.lset(L_FA);
+                self.get(b);
+                self.lset(L_FB);
+            }
+            PendingCmp::Imm(a, v) => {
+                self.get(a);
+                self.lset(L_FA);
+                self.i64c(v);
+                self.lset(L_FB);
+            }
+        }
+    }
+
+    fn cmp_uses_reg(&self, x: lm::Reg) -> bool {
+        match self.pending_cmp {
+            PendingCmp::None => false,
+            PendingCmp::Reg(a, b) => a == x || b == x,
+            PendingCmp::Imm(a, _) => a == x,
+        }
+    }
+
     fn new_block(&mut self) {
+        if !self.blks.is_empty() {
+            self.flush_cmp();
+        }
         self.blks.push(Blk {
             code: Vec::new(),
             relocs: Vec::new(),
@@ -283,6 +332,9 @@ impl Wasm {
 
     // Pops into register x.
     fn set(&mut self, x: lm::Reg) {
+        if self.cmp_uses_reg(x) {
+            self.flush_cmp();
+        }
         let g = global_of(x);
         if g >= 0 {
             self.gset(g as u32);
@@ -435,8 +487,34 @@ impl Wasm {
 
     // Pushes the condition c of the last compare (an i32).
     fn cond(&mut self, c: lm::Cond) {
-        self.lget(L_FA);
-        self.lget(L_FB);
+        let p = self.pending_cmp;
+        match p {
+            PendingCmp::Reg(a, b) => {
+                self.cmp_used = true;
+                self.get(a);
+                self.get(b);
+            }
+            PendingCmp::Imm(a, v) => {
+                self.cmp_used = true;
+                if v == 0 && c == lm::EQ {
+                    self.get(a);
+                    self.op(0x50); // i64.eqz
+                    return;
+                }
+                if v == 0 && c == lm::NE {
+                    self.get(a);
+                    self.op(0x50); // i64.eqz
+                    self.op(0x45); // i32.eqz
+                    return;
+                }
+                self.get(a);
+                self.i64c(v);
+            }
+            PendingCmp::None => {
+                self.lget(L_FA);
+                self.lget(L_FB);
+            }
+        }
         self.op(match c {
             lm::EQ => 0x51,
             lm::NE => 0x52,
@@ -475,6 +553,7 @@ impl Wasm {
 
     // Calls sym (a fero function, or a block of one: a .r entry).
     fn call_sym(&mut self, sym: &str) {
+        self.flush_cmp();
         self.pass_ra();
         self.op(0x41); // i32.const the entry block
         self.reloc(obj::WASM_CALL, sym, 5, 0);
@@ -547,6 +626,8 @@ impl Machine for Wasm {
 
     fn begin(&mut self) {
         self.blks = Vec::new();
+        self.pending_cmp = PendingCmp::None;
+        self.cmp_used = false;
         self.new_block();
         self.labels = Vec::new();
         self.calls = Vec::new();
@@ -695,6 +776,7 @@ impl Machine for Wasm {
                 }
             }
             let b = &mut self.blks[i];
+            strip_dead_local_tees(b);
             starts.push(body.len());
             if b.fixes.is_empty() {
                 body.extend_from_slice(b.code.as_slice());
@@ -909,6 +991,9 @@ impl Machine for Wasm {
     }
 
     fn mov(&mut self, dst: lm::Reg, src: lm::Reg) {
+        if dst == src {
+            return;
+        }
         self.get(src);
         self.set(dst);
     }
@@ -932,6 +1017,9 @@ impl Machine for Wasm {
     }
 
     fn addr_of(&mut self, dst: lm::Reg, base: lm::Reg, off: i64) {
+        if dst == base && off == 0 {
+            return;
+        }
         self.get(base);
         if off != 0 {
             self.i64c(off);
@@ -1232,17 +1320,13 @@ impl Machine for Wasm {
     }
 
     fn cmp(&mut self, a: lm::Reg, b: lm::Reg) {
-        self.get(a);
-        self.lset(L_FA);
-        self.get(b);
-        self.lset(L_FB);
+        self.pending_cmp = PendingCmp::Reg(a, b);
+        self.cmp_used = false;
     }
 
     fn cmp_imm(&mut self, a: lm::Reg, v: i64) {
-        self.get(a);
-        self.lset(L_FA);
-        self.i64c(v);
-        self.lset(L_FB);
+        self.pending_cmp = PendingCmp::Imm(a, v);
+        self.cmp_used = false;
     }
 
     fn set_cond(&mut self, dst: lm::Reg, c: lm::Cond) {
@@ -1322,6 +1406,18 @@ impl Machine for Wasm {
     }
 
     fn select_reg(&mut self, dst: lm::Reg, a: lm::Reg, b: lm::Reg, c: lm::Cond) {
+        if c == lm::NE {
+            if let PendingCmp::Imm(cr, 0) = self.pending_cmp {
+                self.cmp_used = true;
+                self.get(b);
+                self.get(a);
+                self.get(cr);
+                self.op(0x50); // i64.eqz: select(b, a, cr == 0) == select(a, b, cr != 0)
+                self.op(0x1b);
+                self.set(dst);
+                return;
+            }
+        }
         self.get(a);
         self.get(b);
         self.cond(c);
@@ -1449,6 +1545,7 @@ impl Machine for Wasm {
         self.call_sym(sym);
     }
     fn jump_sym(&mut self, sym: &String) {
+        self.flush_cmp();
         self.op(0x41); // i32.const the entry block
         self.reloc(obj::WASM_CALL, sym, 5, 0);
         self.op(0x10); // call the target function
@@ -1462,6 +1559,7 @@ impl Machine for Wasm {
     }
 
     fn call_reg(&mut self, x: lm::Reg) {
+        self.flush_cmp();
         self.pass_ra();
         self.get(x);
         self.i64c(0xffff);
@@ -1478,6 +1576,7 @@ impl Machine for Wasm {
     }
 
     fn call_c(&mut self, sym: &str, fn_reg: lm::Reg, args: &Vec<CArg>, cret: &lm::CRet) {
+        self.flush_cmp();
         let _ = fn_reg;
         if !self.cfg.internal_call_prefix.is_empty()
             && sym.starts_with(self.cfg.internal_call_prefix.as_str())
@@ -1890,5 +1989,209 @@ impl Wasm {
         self.op(0x88);
         self.op(0x7c);
         self.set(dst);
+    }
+}
+
+// Skips one LEB128 (unsigned or signed) starting at `pos`, returning the byte
+// offset immediately after it, or `None` if truncated.
+fn skip_leb(code: &[u8], mut pos: usize) -> Option<usize> {
+    let n = code.len();
+    while pos < n {
+        let b = code[pos];
+        pos += 1;
+        if b & 0x80 == 0 {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+// Reads an unsigned LEB128 starting at `pos`.
+fn read_uleb_at(code: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    let n = code.len();
+    while pos < n {
+        let b = code[pos];
+        pos += 1;
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some((v, pos));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+// Decodes one straight-line (non-control-flow) Wasm instruction emitted by
+// `Wasm`. Returns `(next_pos, opcode, local_idx)` (with `local_idx = u32::MAX`
+// for non-local instructions), or `None` at any control-flow / call / unknown
+// opcode.
+fn step_straight_insn(code: &[u8], pos: usize) -> Option<(usize, u8, u32)> {
+    if pos >= code.len() {
+        return None;
+    }
+    let op = code[pos];
+    if op == 0x20 || op == 0x21 || op == 0x22 {
+        let (idx, next) = read_uleb_at(code, pos + 1)?;
+        return Some((next, op, idx as u32));
+    }
+    if op == 0x23 || op == 0x24 {
+        let next = skip_leb(code, pos + 1)?;
+        return Some((next, op, u32::MAX));
+    }
+    if op >= 0x28 && op <= 0x3e {
+        let p1 = skip_leb(code, pos + 1)?;
+        let next = skip_leb(code, p1)?;
+        return Some((next, op, u32::MAX));
+    }
+    if op == 0x41 || op == 0x42 {
+        let next = skip_leb(code, pos + 1)?;
+        return Some((next, op, u32::MAX));
+    }
+    if op == 0x1b || (op >= 0x45 && op <= 0xc4) {
+        return Some((pos + 1, op, u32::MAX));
+    }
+    None
+}
+
+// Conservative intra-block dead `local.tee` eliminator: removes a 2-byte
+// `local.tee r` (`r < L_SP`) when straight-line instructions in the same block
+// unconditionally overwrite `r` (`local.set r` / `local.tee r`) before any read
+// of `r`, control-flow op, call, fixup, or relocation. Never reorders code.
+fn strip_dead_local_tees(b: &mut Blk) {
+    let n = b.code.len();
+    if n < 4 {
+        return;
+    }
+    let mut barrier: Vec<bool> = Vec::new();
+    barrier.resize(n, false);
+    for f in b.fixes.iter() {
+        if f.0 < n {
+            barrier[f.0] = true;
+        }
+    }
+    for r in b.relocs.iter() {
+        if r.kind == obj::DYN_USE || r.kind == obj::DYN_SLOT {
+            continue;
+        }
+        let at = r.off as usize;
+        // Mark the opcode byte just before the relocation operand as well.
+        if at > 0 && at - 1 < n {
+            barrier[at - 1] = true;
+        }
+        let span = if r.kind == obj::WASM_CALL {
+            11
+        } else if r.kind == obj::WASM_ADDR || r.kind == obj::WASM_SELFPC {
+            10
+        } else if r.kind == obj::WASM_IMPORT {
+            5
+        } else {
+            1
+        };
+        let end = (at + span).min(n);
+        let mut j = at;
+        while j < end {
+            barrier[j] = true;
+            j += 1;
+        }
+    }
+
+    let mut dead: Vec<usize> = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        if barrier[pos] {
+            pos += 1;
+            continue;
+        }
+        let Some((next, op, lidx)) = step_straight_insn(b.code.as_slice(), pos) else {
+            // Skip past unknown / control-flow opcode safely by advancing to
+            // the end of this straight-line run (conservative: stop scanning
+            // once we hit unknown variable-length encodings inside a block).
+            break;
+        };
+        let mut hit_barrier = false;
+        let mut j = pos;
+        while j < next {
+            if barrier[j] {
+                hit_barrier = true;
+                break;
+            }
+            j += 1;
+        }
+        if hit_barrier {
+            pos = next;
+            continue;
+        }
+        if op == 0x22 && next - pos == 2 && lidx < L_SP {
+            let mut scan = next;
+            while scan < n && !barrier[scan] {
+                let Some((snext, sop, slidx)) = step_straight_insn(b.code.as_slice(), scan) else {
+                    break;
+                };
+                let mut sb = false;
+                let mut k = scan;
+                while k < snext {
+                    if barrier[k] {
+                        sb = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if sb {
+                    break;
+                }
+                if sop == 0x20 && slidx == lidx {
+                    break;
+                }
+                if (sop == 0x21 || sop == 0x22) && slidx == lidx {
+                    dead.push(pos);
+                    break;
+                }
+                scan = snext;
+            }
+        }
+        pos = next;
+    }
+
+    if dead.is_empty() {
+        return;
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(n - dead.len() * 2);
+    let mut prev = 0usize;
+    for d in dead.iter() {
+        out.extend_from_slice(&b.code[prev..*d]);
+        prev = *d + 2;
+    }
+    out.extend_from_slice(&b.code[prev..]);
+    b.code = out;
+
+    for f in b.fixes.iter_mut() {
+        let orig = f.0;
+        let mut saved = 0usize;
+        for d in dead.iter() {
+            if *d < orig {
+                saved += 2;
+            } else {
+                break;
+            }
+        }
+        f.0 = orig - saved;
+    }
+    for r in b.relocs.iter_mut() {
+        let orig = r.off as usize;
+        let mut saved = 0usize;
+        for d in dead.iter() {
+            if *d < orig {
+                saved += 2;
+            } else {
+                break;
+            }
+        }
+        r.off = (orig - saved) as u32;
     }
 }
