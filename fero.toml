@@ -1,6 +1,6 @@
 [package]
 name = "codegen"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-dependency native code generation library: SSA IR, optimizer, greedy register allocator, ARM64/AMD64/Wasm32 emitters, Mach-O/ELF/PE/Wasm linkers, and cross-platform JIT runtime"
 license = "MIT"
 repository = "https://github.com/fero-crates/codegen"

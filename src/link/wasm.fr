@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    bits::{self as w, get_sleb_n, put_sleb_n, put_uleb_n, sleb, uleb},
+    bits::{self as w, get_sleb_n, sleb, uleb},
     link::{align_up, get32, set32, set64},
     obj::{self, Object},
 };
@@ -34,6 +34,48 @@ struct Fun {
     name: String,
     off: u64,
     end: u64,
+}
+
+// A compact LEB128 replacement for a fixed-width (5 or 10 byte) relocation in TEXT.
+struct CodePatch {
+    off: usize,
+    old_len: u8,
+    new_len: u8,
+    bytes: [u8; 10],
+}
+
+fn patch_uleb(off: usize, old_len: u8, v: u64) -> CodePatch {
+    let mut tmp: Vec<u8> = Vec::new();
+    uleb(&mut tmp, v);
+    let mut bytes = [0u8; 10];
+    let mut i = 0;
+    while i < tmp.len() {
+        bytes[i] = tmp[i];
+        i += 1;
+    }
+    CodePatch {
+        off,
+        old_len,
+        new_len: tmp.len() as u8,
+        bytes,
+    }
+}
+
+fn patch_sleb(off: usize, old_len: u8, v: i64) -> CodePatch {
+    let mut tmp: Vec<u8> = Vec::new();
+    sleb(&mut tmp, v);
+    let mut bytes = [0u8; 10];
+    let mut i = 0;
+    while i < tmp.len() {
+        bytes[i] = tmp[i];
+        i += 1;
+    }
+    CodePatch {
+        off,
+        old_len,
+        new_len: tmp.len() as u8,
+        bytes,
+    }
 }
 
 // The function (index in funs, by offset) a text offset is in (binary
@@ -188,6 +230,8 @@ struct Wasm<'a> {
     /// Each symbol's value (an address, or a PC) if defined.
     value: Vec<i64>,
     known: Vec<bool>,
+    /// Compact LEB128 patches for code relocations (applied in `code_section`).
+    patches: Vec<CodePatch>,
 }
 
 // The functions (in text order) and the imports: the undefined names calls
@@ -254,6 +298,7 @@ fn new_wasm<'a>(o: &'a Object, opts: &'a WasmLinkOptions) -> Result<Wasm<'a>, St
         mem_end: 0,
         value: Vec::new(),
         known: Vec::new(),
+        patches: Vec::new(),
     })
 }
 
@@ -315,7 +360,6 @@ impl<'a> Wasm<'a> {
     fn relocate(&mut self) -> Result<(), String> {
         let o = self.o;
         let nimp = self.nimp() as i64;
-        let code = &mut self.code;
         for r in o.relocs.iter() {
             let sname = o.names[r.sym as usize].clone();
             let at = r.off as usize;
@@ -323,7 +367,8 @@ impl<'a> Wasm<'a> {
                 continue;
             }
             if r.kind == obj::WASM_IMPORT {
-                put_uleb_n(code, at, self.import_ix[&sname] as u64, 5);
+                self.patches
+                    .push(patch_uleb(at, 5, self.import_ix[&sname] as u64));
                 continue;
             }
             if r.kind == obj::WASM_SELFPC {
@@ -331,8 +376,9 @@ impl<'a> Wasm<'a> {
                 if fi < 0 {
                     return Err("wasmlink: a relocation in no function".to_string());
                 }
-                let add = get_sleb_n(code.as_slice(), at, 10);
-                put_sleb_n(code, at, ((nimp + fi) << 16) + add, 10);
+                let add = get_sleb_n(self.code.as_slice(), at, 10);
+                self.patches
+                    .push(patch_sleb(at, 10, ((nimp + fi) << 16) + add));
                 continue;
             }
             let v = if self.opts.text_base_sym.as_deref() == Some(sname.as_str()) {
@@ -343,11 +389,11 @@ impl<'a> Wasm<'a> {
                 return Err(format!("wasmlink: undefined: {}", sname));
             };
             if r.kind == obj::WASM_CALL {
-                put_sleb_n(code, at, v & 0xffff, 5);
-                put_uleb_n(code, at + 6, (v >> 16) as u64, 5);
+                self.patches.push(patch_sleb(at, 5, v & 0xffff));
+                self.patches.push(patch_uleb(at + 6, 5, (v >> 16) as u64));
             } else if r.kind == obj::WASM_ADDR {
-                let add = get_sleb_n(code.as_slice(), at, 10);
-                put_sleb_n(code, at, v + add, 10);
+                let add = get_sleb_n(self.code.as_slice(), at, 10);
+                self.patches.push(patch_sleb(at, 10, v + add));
             } else if r.kind == obj::ABS64 && r.sec != obj::TEXT {
                 set64(&mut self.sects[r.sec], at, v as u64);
             } else {
@@ -356,6 +402,7 @@ impl<'a> Wasm<'a> {
                 );
             }
         }
+        self.patches.sort_by(|a, b| a.off.cmp(&b.off));
         Ok(())
     }
 
@@ -551,8 +598,33 @@ impl<'a> Wasm<'a> {
             .unwrap_or(0);
         let mut b: Vec<u8> = Vec::new();
         uleb(&mut b, self.funs.len() as u64 + 3);
+        let mut pi = 0usize;
+        let np = self.patches.len();
+        let mut body_buf: Vec<u8> = Vec::new();
         for f in self.funs.iter() {
-            b.extend_from_slice(&self.code[f.off as usize..f.end as usize]);
+            let f_off = f.off as usize;
+            let f_end = f.end as usize;
+            let (_, hdr_len) = read_uleb(self.code.as_slice(), f_off);
+            let body_start = f_off + hdr_len;
+            while pi < np && self.patches[pi].off < body_start {
+                pi += 1;
+            }
+            if pi >= np || self.patches[pi].off >= f_end {
+                b.extend_from_slice(&self.code[f_off..f_end]);
+                continue;
+            }
+            body_buf.clear();
+            let mut cur = body_start;
+            while pi < np && self.patches[pi].off < f_end {
+                let p = &self.patches[pi];
+                body_buf.extend_from_slice(&self.code[cur..p.off]);
+                body_buf.extend_from_slice(&p.bytes[..p.new_len as usize]);
+                cur = p.off + p.old_len as usize;
+                pi += 1;
+            }
+            body_buf.extend_from_slice(&self.code[cur..f_end]);
+            uleb(&mut b, body_buf.len() as u64);
+            b.extend_from_slice(body_buf.as_slice());
         }
         for bi in 0u8..3 {
             let body = run_body(
@@ -762,4 +834,69 @@ fn run_body(kind: u8, entry: i64, argc: i64, argv: i64, top: i64) -> Vec<u8> {
     c.push(0x00);
     c.push(0x0b);
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::put_sleb_n;
+
+    #[test]
+    fn link_compacts_fixed_width_reloc_leb128() {
+        crate::arena::scope(|| {
+            let mut o = obj::new_object("wasm32");
+            // Static rodata byte so WASM_ADDR has a target at 4096.
+            o.define("ro_val", obj::RO_DATA, 1, false);
+            o.sects[obj::RO_DATA].push(42);
+
+            // Build `main` with a 10-byte WASM_ADDR placeholder + 5-byte WASM_IMPORT call.
+            let mut body: Vec<u8> = Vec::new();
+            uleb(&mut body, 0); // 0 locals
+            body.push(0x42); // i64.const <WASM_ADDR>
+            let addr_at = body.len();
+            for _ in 0..10 {
+                body.push(0);
+            }
+            put_sleb_n(&mut body, addr_at, 0, 10);
+            body.push(0x1a); // drop
+            body.push(0x10); // call <WASM_IMPORT>
+            let imp_at = body.len();
+            for _ in 0..5 {
+                body.push(0);
+            }
+            body.push(0x41); // i32.const 0
+            body.push(0x00);
+            body.push(0x0b); // end
+
+            let mut entry_bytes: Vec<u8> = Vec::new();
+            uleb(&mut entry_bytes, body.len() as u64);
+            let hdr_len = entry_bytes.len();
+            entry_bytes.extend_from_slice(body.as_slice());
+
+            o.define("main", obj::TEXT, 1, true);
+            o.sects[obj::TEXT].extend_from_slice(entry_bytes.as_slice());
+
+            o.reloc(
+                obj::TEXT,
+                (hdr_len + addr_at) as u32,
+                obj::WASM_ADDR,
+                "ro_val",
+            );
+            o.reloc(
+                obj::TEXT,
+                (hdr_len + imp_at) as u32,
+                obj::WASM_IMPORT,
+                "host_nop#:",
+            );
+
+            let wasm = link(o.r()).unwrap();
+            assert_eq!(&wasm[0..8], &[0x00, b'a', b's', b'm', 1, 0, 0, 0]);
+            // Compacted `i64.const 4096` (2 bytes: 0x80 0x20) and `call 0` (1 byte: 0x00)
+            // save 8 + 4 = 12 bytes compared to padded 10 + 5 encodings.
+            assert!(
+                !wasm.windows(4).any(|w| w == [0x80, 0x80, 0x80, 0x00]),
+                "overlong zero-padded LEB128 remained in linked wasm"
+            );
+        });
+    }
 }

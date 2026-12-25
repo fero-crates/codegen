@@ -20,8 +20,7 @@
 
 pub use crate::bits::{
     G_CTX, G_DEPTH, G_FP, G_G, G_IDLE_FP, G_IDLE_PC, G_IDLE_SP, G_LOC, G_NEED, G_RA, G_RA_OUT,
-    G_REASON, G_RET, G_RV, G_SP, G_TARGET, G_WAIT, NUM_GLOBALS, get_sleb_n, put_sleb_n, put_uleb_n,
-    sleb, uleb,
+    G_REASON, G_RET, G_RV, G_SP, G_TARGET, G_WAIT, NUM_GLOBALS, get_sleb_n, put_sleb_n, sleb, uleb,
 };
 use crate::{
     arena::{Mut, alloc_mut},
@@ -678,34 +677,61 @@ impl Machine for Wasm {
                 }
             }
             let b = &mut self.blks[i];
-            for f in b.fixes.iter() {
-                let (at, kind, v) = *f;
-                if kind == FIX_BLOCK {
-                    put_sleb_n(&mut b.code, at, self.labels[v as usize], 5);
-                    continue;
-                }
-                let t = self.labels[(v >> 8) as usize] as usize;
-                let x = v & 255;
-                let n = stack.len();
-                let d = if sh.start[t] == sh.start[i] {
-                    let want = if t > i { t << 1 } else { t << 1 | 1 };
-                    let mut j = n;
-                    while j > 0 && stack[j - 1] != want {
-                        j -= 1;
-                    }
-                    if j == 0 {
-                        return failed("wasm: a jump's target is not open".to_string());
-                    }
-                    n - j
-                } else if t > i {
-                    n + sh.seg[t] - sh.seg[i] - 1
-                } else {
-                    n + sh.nseg - 1 - sh.seg[i]
-                };
-                put_uleb_n(&mut b.code, at, d as u64 + x, 5);
-            }
             starts.push(body.len());
-            body.extend_from_slice(b.code.as_slice());
+            if b.fixes.is_empty() {
+                body.extend_from_slice(b.code.as_slice());
+            } else {
+                // Emit compact minimal LEB128 for each 5-byte fix placeholder
+                // and shift this block's relocation offsets accordingly.
+                let mut enc: Vec<(usize, Vec<u8>)> = Vec::with_capacity(b.fixes.len());
+                for f in b.fixes.iter() {
+                    let (at, kind, v) = *f;
+                    let mut buf: Vec<u8> = Vec::new();
+                    if kind == FIX_BLOCK {
+                        sleb(&mut buf, self.labels[v as usize]);
+                    } else {
+                        let t = self.labels[(v >> 8) as usize] as usize;
+                        let x = v & 255;
+                        let n = stack.len();
+                        let d = if sh.start[t] == sh.start[i] {
+                            let want = if t > i { t << 1 } else { t << 1 | 1 };
+                            let mut j = n;
+                            while j > 0 && stack[j - 1] != want {
+                                j -= 1;
+                            }
+                            if j == 0 {
+                                return failed("wasm: a jump's target is not open".to_string());
+                            }
+                            n - j
+                        } else if t > i {
+                            n + sh.seg[t] - sh.seg[i] - 1
+                        } else {
+                            n + sh.nseg - 1 - sh.seg[i]
+                        };
+                        uleb(&mut buf, d as u64 + x);
+                    }
+                    enc.push((at, buf));
+                }
+                let mut prev = 0usize;
+                for (at, buf) in enc.iter() {
+                    body.extend_from_slice(&b.code[prev..*at]);
+                    body.extend_from_slice(buf.as_slice());
+                    prev = *at + 5;
+                }
+                body.extend_from_slice(&b.code[prev..]);
+                for r in b.relocs.iter_mut() {
+                    let orig = r.off as usize;
+                    let mut saved = 0usize;
+                    for (at, buf) in enc.iter() {
+                        if *at < orig {
+                            saved += 5 - buf.len();
+                        } else {
+                            break;
+                        }
+                    }
+                    r.off = (orig - saved) as u32;
+                }
+            }
             // Loops whose last block this is.
             while !stack.is_empty() {
                 let top = stack[stack.len() - 1];
