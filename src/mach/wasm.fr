@@ -54,18 +54,22 @@ const NUM_LOCALS: u32 = L_FA + 10;
 const I32: u8 = 0x7f;
 const I64: u8 = 0x7e;
 
-// Fixups in a block: the block number of a label (a padded i32.const).
-const FIX_BLOCK: u8 = 0;
-// A jump's branch depth (label << 8 | the ifs around the branch): to its
-// target's wasm block or loop in the segment, to a later segment's code, or
-// to the dispatch.
-const FIX_JUMP: u8 = 2;
+// Fixups in a block: an unconditional jump (`jump_to`) or conditional jump
+// (`jump_if`). Both occupy a 1-byte sentinel in `Blk::code` and expand in
+// `finish()` to compact direct `br`/`br_if` (2 bytes) or dispatch-loop
+// sequences (for cross-segment backward jumps).
+const FIX_JUMP_UNCOND: u8 = 1;
+const FIX_JUMP_IF: u8 = 2;
 
 /// A block's code: relocations and fixups at offsets into it.
 struct Blk {
     code: Vec<u8>,
     relocs: Vec<Reloc>,
     fixes: Vec<(usize, u8, u64)>,
+    // Tracks an immediately preceding 2-byte `local.set l` (`l < 128`) so
+    // `lget(l)` can fuse it into `local.tee l`.
+    last_lset_end: usize,
+    last_lset_id: u32,
 }
 
 /// Runtime symbol configuration for the [`Wasm`] machine backend.
@@ -98,6 +102,7 @@ pub struct Wasm {
     // Blocks entered from elsewhere but calls' returns (the dispatch's).
     entries: Vec<usize>,
     tag: i64,
+    used_g: bool,
     err: String,
 }
 
@@ -113,6 +118,7 @@ pub fn new_machine_with(cfg: WasmConfig) -> Mut<Wasm> {
         calls: Vec::new(),
         entries: Vec::new(),
         tag: 0,
+        used_g: false,
         err: String::new(),
     })
 }
@@ -199,10 +205,19 @@ impl Wasm {
             code: Vec::new(),
             relocs: Vec::new(),
             fixes: Vec::new(),
+            last_lset_end: usize::MAX,
+            last_lset_id: 0,
         });
     }
 
     fn lget(&mut self, l: u32) {
+        let b = self.b();
+        if l < 128 && b.code.len() == b.last_lset_end && b.last_lset_id == l {
+            let n = b.code.len();
+            b.code[n - 2] = 0x22; // fuse `local.set l; local.get l` -> `local.tee l`
+            b.last_lset_end = usize::MAX;
+            return;
+        }
         self.op(0x20);
         self.u(l as u64);
     }
@@ -210,6 +225,11 @@ impl Wasm {
     fn lset(&mut self, l: u32) {
         self.op(0x21);
         self.u(l as u64);
+        if l < 128 {
+            let b = self.b();
+            b.last_lset_end = b.code.len();
+            b.last_lset_id = l;
+        }
     }
 
     // The local caching global g (SP, FP, G), or none.
@@ -226,6 +246,9 @@ impl Wasm {
     }
 
     fn gget(&mut self, g: u32) {
+        if g == G_G {
+            self.used_g = true;
+        }
         let l = Wasm::cached(g);
         if l >= 0 {
             self.lget(l as u32);
@@ -236,6 +259,9 @@ impl Wasm {
     }
 
     fn gset(&mut self, g: u32) {
+        if g == G_G {
+            self.used_g = true;
+        }
         let l = Wasm::cached(g);
         if l >= 0 {
             self.op(0x22); // local.tee
@@ -243,17 +269,6 @@ impl Wasm {
         }
         self.op(0x24);
         self.u(g as u64);
-    }
-
-    // The cached globals read again (after a call: it may have moved the
-    // stack, or switched).
-    fn reload(&mut self) {
-        let gs = [G_SP, G_FP, G_G];
-        for g in gs.iter() {
-            self.op(0x23);
-            self.u(*g as u64);
-            self.lset(Wasm::cached(*g) as u32);
-        }
     }
 
     // Pushes register x.
@@ -381,33 +396,24 @@ impl Wasm {
         self.gset(g);
     }
 
-    // A padded field fixed up at finish.
-    fn fix(&mut self, kind: u8, v: u64) {
+    // A 1-byte sentinel replaced at finish() by compact branch instructions.
+    fn fix_jump(&mut self, kind: u8, l: LLabel, extra: u64) {
         let b = self.b();
         let at = b.code.len();
-        b.fixes.push((at, kind, v));
-        for _ in 0..5 {
-            b.code.push(0x80);
-        }
-        b.code[at + 4] = 0;
+        b.fixes.push((at, kind, (l as u64) << 8 | extra));
+        b.code.push(0);
     }
 
-    // Branches to label l (extra: the ifs around the branch): forward to
-    // its block's code directly, else through the loop's dispatch.
+    // Branches to label l (extra: the ifs around the branch): direct `br`
+    // within the segment or forward to a later segment; through the loop's
+    // dispatch only for cross-segment backward jumps.
     fn jump_to(&mut self, l: LLabel, extra: u64) {
-        self.op(0x41); // i32.const block
-        self.fix(FIX_BLOCK, l as u64);
-        self.lset(L_PCB);
-        self.op(0x0c);
-        self.fix(FIX_JUMP, (l as u64) << 8 | extra);
+        self.fix_jump(FIX_JUMP_UNCOND, l, extra);
     }
 
-    // If the i32 on the stack is not 0, to l.
+    // If the i32 on the stack is not 0, to l (`br_if` for direct jumps).
     fn jump_if(&mut self, l: LLabel) {
-        self.op(0x04);
-        self.op(0x40);
-        self.jump_to(l, 1);
-        self.op(0x0b);
+        self.fix_jump(FIX_JUMP_IF, l, 0);
     }
 
     // A relocation of kind against sym at the current offset; n bytes of
@@ -454,7 +460,8 @@ impl Wasm {
     }
 
     // After a call: unwinds if it did; the next block is where the caller
-    // goes on (its PC was passed).
+    // goes on (its PC was passed). Normal return 0 preserves SP/FP/G; yield
+    // or unwind (return 1) re-enters the caller at `finish()` which reloads them.
     fn after_call(&mut self) {
         self.op(0x04);
         self.op(0x40);
@@ -464,7 +471,6 @@ impl Wasm {
         let next = self.blks.len() as u64;
         self.calls.push(next << 32 | (self.tag + 1) as u64);
         self.new_block();
-        self.reload();
     }
 
     // Calls sym (a fero function, or a block of one: a .r entry).
@@ -546,6 +552,7 @@ impl Machine for Wasm {
         self.calls = Vec::new();
         self.entries = Vec::new();
         self.tag = 0;
+        self.used_g = false;
         self.err = String::new();
     }
 
@@ -559,15 +566,13 @@ impl Machine for Wasm {
         let mut i = 0;
         while i < k {
             for f in self.blks[i].fixes.iter() {
-                let (_, kind, v) = *f;
-                let l = if kind == FIX_JUMP { v >> 8 } else { v };
+                let (_, _, v) = *f;
+                let l = v >> 8;
                 let t = self.labels[l as usize];
                 if t < 0 {
                     return failed("wasm: a label is not bound".to_string());
                 }
-                if kind == FIX_JUMP {
-                    jumps.push((i, t as usize));
-                }
+                jumps.push((i, t as usize));
             }
             i += 1;
         }
@@ -589,44 +594,55 @@ impl Machine for Wasm {
             uleb(&mut body, *n as u64);
             body.push(*t);
         }
-        // local.get 0; local.set 1; the cached globals; loop; block per
-        // segment; local.get 1; br_table to the segment of each block.
-        body.push(0x20);
-        body.push(0);
+        // Cache SP and FP (and G only when the function touches GREG).
+        body.push(0x23);
+        uleb(&mut body, G_SP as u64);
         body.push(0x21);
-        body.push(1);
-        let gs = [G_SP, G_FP, G_G];
-        for g in gs.iter() {
+        uleb(&mut body, L_SP as u64);
+        body.push(0x23);
+        uleb(&mut body, G_FP as u64);
+        body.push(0x21);
+        uleb(&mut body, L_FP as u64);
+        if self.used_g {
             body.push(0x23);
-            uleb(&mut body, *g as u64);
+            uleb(&mut body, G_G as u64);
             body.push(0x21);
-            uleb(&mut body, Wasm::cached(*g) as u64);
+            uleb(&mut body, L_G as u64);
         }
-        body.push(0x03);
-        body.push(0x40);
-        i = 0;
-        while i < sh.nseg {
-            body.push(0x02);
+        let need_dispatch = sh.nseg > 1;
+        if need_dispatch {
+            // local.get 0; local.set 1; loop; block per segment; local.get 1;
+            // br_table to the segment of each block.
+            body.push(0x20);
+            body.push(0);
+            body.push(0x21);
+            body.push(1);
+            body.push(0x03);
             body.push(0x40);
-            i += 1;
+            i = 0;
+            while i < sh.nseg {
+                body.push(0x02);
+                body.push(0x40);
+                i += 1;
+            }
+            body.push(0x20);
+            body.push(1);
+            body.push(0x0e);
+            uleb(&mut body, k as u64);
+            i = 0;
+            while i < k {
+                uleb(
+                    &mut body,
+                    if sh.start[i] == i {
+                        sh.seg[i] as u64
+                    } else {
+                        0
+                    },
+                );
+                i += 1;
+            }
+            uleb(&mut body, 0);
         }
-        body.push(0x20);
-        body.push(1);
-        body.push(0x0e);
-        uleb(&mut body, k as u64);
-        i = 0;
-        while i < k {
-            uleb(
-                &mut body,
-                if sh.start[i] == i {
-                    sh.seg[i] as u64
-                } else {
-                    0
-                },
-            );
-            i += 1;
-        }
-        uleb(&mut body, 0);
         // The segments: each block's code within the wasm blocks and loops
         // open there (stack: target << 1 for a block, header << 1 | 1 for a
         // loop).
@@ -638,7 +654,9 @@ impl Machine for Wasm {
                 if !stack.is_empty() {
                     return failed("wasm: a segment's structure is open".to_string());
                 }
-                body.push(0x0b);
+                if need_dispatch {
+                    body.push(0x0b);
+                }
                 // Blocks for jumps to the segment's top level, the last
                 // target's outermost.
                 let mut e = i + 1;
@@ -681,33 +699,57 @@ impl Machine for Wasm {
             if b.fixes.is_empty() {
                 body.extend_from_slice(b.code.as_slice());
             } else {
-                // Emit compact minimal LEB128 for each 5-byte fix placeholder
-                // and shift this block's relocation offsets accordingly.
+                // Expand each 1-byte jump sentinel to a compact direct `br`/`br_if`
+                // (2 bytes) or a dispatch-loop sequence for cross-segment backward
+                // jumps, shifting this block's relocation offsets accordingly.
                 let mut enc: Vec<(usize, Vec<u8>)> = Vec::with_capacity(b.fixes.len());
                 for f in b.fixes.iter() {
                     let (at, kind, v) = *f;
-                    let mut buf: Vec<u8> = Vec::new();
-                    if kind == FIX_BLOCK {
-                        sleb(&mut buf, self.labels[v as usize]);
+                    let t = self.labels[(v >> 8) as usize] as usize;
+                    let x = v & 255;
+                    let n = stack.len();
+                    let same_seg = sh.start[t] == sh.start[i];
+                    let direct = same_seg || t > i;
+                    let d = if same_seg {
+                        let want = if t > i { t << 1 } else { t << 1 | 1 };
+                        let mut j = n;
+                        while j > 0 && stack[j - 1] != want {
+                            j -= 1;
+                        }
+                        if j == 0 {
+                            return failed("wasm: a jump's target is not open".to_string());
+                        }
+                        n - j
+                    } else if t > i {
+                        n + sh.seg[t] - sh.seg[i] - 1
                     } else {
-                        let t = self.labels[(v >> 8) as usize] as usize;
-                        let x = v & 255;
-                        let n = stack.len();
-                        let d = if sh.start[t] == sh.start[i] {
-                            let want = if t > i { t << 1 } else { t << 1 | 1 };
-                            let mut j = n;
-                            while j > 0 && stack[j - 1] != want {
-                                j -= 1;
-                            }
-                            if j == 0 {
-                                return failed("wasm: a jump's target is not open".to_string());
-                            }
-                            n - j
-                        } else if t > i {
-                            n + sh.seg[t] - sh.seg[i] - 1
+                        n + sh.nseg - 1 - sh.seg[i]
+                    };
+                    let mut buf: Vec<u8> = Vec::new();
+                    if kind == FIX_JUMP_IF {
+                        if direct {
+                            buf.push(0x0d); // br_if d
+                            uleb(&mut buf, d as u64 + x);
                         } else {
-                            n + sh.nseg - 1 - sh.seg[i]
-                        };
+                            buf.push(0x04); // if void
+                            buf.push(0x40);
+                            buf.push(0x41); // i32.const t
+                            sleb(&mut buf, t as i64);
+                            buf.push(0x21); // local.set L_PCB
+                            buf.push(L_PCB as u8);
+                            buf.push(0x0c); // br (d + x + 1)
+                            uleb(&mut buf, d as u64 + x + 1);
+                            buf.push(0x0b); // end
+                        }
+                    } else if direct {
+                        buf.push(0x0c); // br (d + x)
+                        uleb(&mut buf, d as u64 + x);
+                    } else {
+                        buf.push(0x41); // i32.const t
+                        sleb(&mut buf, t as i64);
+                        buf.push(0x21); // local.set L_PCB
+                        buf.push(L_PCB as u8);
+                        buf.push(0x0c); // br (d + x)
                         uleb(&mut buf, d as u64 + x);
                     }
                     enc.push((at, buf));
@@ -716,20 +758,20 @@ impl Machine for Wasm {
                 for (at, buf) in enc.iter() {
                     body.extend_from_slice(&b.code[prev..*at]);
                     body.extend_from_slice(buf.as_slice());
-                    prev = *at + 5;
+                    prev = *at + 1;
                 }
                 body.extend_from_slice(&b.code[prev..]);
                 for r in b.relocs.iter_mut() {
-                    let orig = r.off as usize;
-                    let mut saved = 0usize;
+                    let orig = r.off as isize;
+                    let mut delta = 0isize;
                     for (at, buf) in enc.iter() {
-                        if *at < orig {
-                            saved += 5 - buf.len();
+                        if (*at as isize) < orig {
+                            delta += buf.len() as isize - 1;
                         } else {
                             break;
                         }
                     }
-                    r.off = (orig - saved) as u32;
+                    r.off = (orig + delta) as u32;
                 }
             }
             // Loops whose last block this is.
@@ -746,7 +788,9 @@ impl Machine for Wasm {
         if !stack.is_empty() {
             return failed("wasm: a segment's structure is open".to_string());
         }
-        body.push(0x0b); // the loop
+        if need_dispatch {
+            body.push(0x0b); // the loop
+        }
         body.push(0x00); // unreachable
         body.push(0x0b); // the function
         let mut code: Vec<u8> = Vec::new();
@@ -810,7 +854,9 @@ impl Machine for Wasm {
         self.push_record();
         self.gget(G_SP);
         self.gset(G_FP);
-        self.gadd(G_SP, -frame);
+        if frame != 0 {
+            self.gadd(G_SP, -frame);
+        }
         // Too deep: on from the next block, from the run loop.
         self.gadd(G_DEPTH, 1);
         self.gget(G_DEPTH);
@@ -1065,10 +1111,7 @@ impl Machine for Wasm {
             self.op(0x0b);
             self.op(0x0b); // (the 32-bit test's)
         }
-        self.op(0x04);
-        self.op(0x40);
-        self.jump_to(ovf, 1);
-        self.op(0x0b);
+        self.jump_if(ovf);
         self.lget(L_T0);
         self.set(dst);
     }
@@ -1298,8 +1341,8 @@ impl Machine for Wasm {
 
     fn branch_non_zero(&mut self, x: lm::Reg, l: LLabel) {
         self.get(x);
-        self.i64c(0);
-        self.op(0x52);
+        self.op(0x50); // i64.eqz
+        self.op(0x45); // i32.eqz
         self.jump_if(l);
     }
 
@@ -1501,9 +1544,6 @@ impl Machine for Wasm {
             c[j] = 0x80;
             j += 1;
         }
-        // (JS may have called fero back on this G: its stack may have
-        // moved.)
-        self.reload();
         if float_ret {
             if f64 {
                 self.op(0xbd);
