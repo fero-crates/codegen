@@ -246,8 +246,15 @@ pub struct WorkerScopeGuard {
     active: bool,
 }
 
-/// Attaches the current worker thread to `id` (from `current_scope()`).
-pub fn enter_worker_scope(id: usize) -> WorkerScopeGuard {
+/// Attaches the current worker thread to `id` (from [`current_scope`]).
+///
+/// # Safety
+///
+/// `id` must either be `0` or a scope identifier returned by [`current_scope`]
+/// for an active enclosing [`scope`] that outlives the returned
+/// [`WorkerScopeGuard`] (the guard must be dropped before that [`scope`]
+/// returns).
+pub unsafe fn enter_worker_scope(id: usize) -> WorkerScopeGuard {
     if id == 0 {
         return WorkerScopeGuard { active: false };
     }
@@ -390,12 +397,12 @@ pub fn alloc_box<T>(v: T) -> Mut<T> {
 
 /// Frees a handle allocated with [`alloc_box`].
 ///
-/// # Safety Discipline
+/// # Safety
 ///
 /// `m` must have been returned by [`alloc_box`], must not have been freed
 /// previously, and no live references or handles to it may be dereferenced
 /// afterward.
-pub fn free_box<T>(m: Mut<T>) {
+pub unsafe fn free_box<T>(m: Mut<T>) {
     if SCOPE_ACTIVE.load(AtomicOrdering::Relaxed) > 0 {
         let sid = CURRENT_SCOPE.with(|c| c.get());
         if sid != 0 {
@@ -484,7 +491,15 @@ impl<T> Mut<T> {
     }
 
     /// Wraps a shared reference to an arena-allocated value as a `Mut<T>`.
-    pub fn from_ref(r: &T) -> Mut<T> {
+    ///
+    /// # Safety
+    ///
+    /// `r` must point to memory that permits mutation through the resulting
+    /// `Mut<T>`, must remain valid for as long as the handle is dereferenced,
+    /// and callers must uphold exclusive aliasing rules before mutating
+    /// through the returned handle (no overlapping `&T` or `&mut T` references
+    /// may be live concurrently).
+    pub unsafe fn from_ref(r: &T) -> Mut<T> {
         Mut {
             _ptr: r as *const T as *mut T,
         }

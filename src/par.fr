@@ -60,7 +60,9 @@ pub(crate) fn par_for<F: Fn(usize) + Sync>(n: usize, chunk: usize, f: F) {
     while w < workers {
         let next_w = next.clone();
         guard.handles.push(std::thread::spawn(move || {
-            let _sg = crate::arena::enter_worker_scope(scope);
+            // SAFETY: `JoinGuard` joins all worker threads before `par_for`
+            // returns, so any enclosing arena `scope` outlives `_sg`.
+            let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
             let fp = unsafe { &*(f_ptr as *const F) };
             loop {
                 let start = next_w.fetch_add(ch, Ordering::Relaxed);
