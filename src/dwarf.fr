@@ -9,9 +9,13 @@ use crate::{
     obj::Object,
 };
 
+/// Generated DWARF 4 debug section payloads.
 pub struct Sections {
+    /// `.debug_abbrev` abbreviation table bytes.
     pub abbrev: Vec<u8>,
+    /// `.debug_info` compilation unit and subprogram DIE bytes.
     pub info: Vec<u8>,
+    /// `.debug_line` line number program bytes.
     pub line: Vec<u8>,
 }
 

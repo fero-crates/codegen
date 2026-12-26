@@ -8,11 +8,20 @@
 //! - **Windows** (`amd64`): `VirtualAlloc(PAGE_READWRITE)` followed by
 //!   `VirtualProtect(PAGE_EXECUTE_READ)` and `FlushInstructionCache`.
 
+// On Linux ARM64 kernels page size can be 4 KiB, 16 KiB, or 64 KiB; using
+// 64 KiB guarantees alignment to all three (and valid adjacent mmap hints).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const PAGE_ALIGN: usize = 65536;
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 const PAGE_ALIGN: usize = 16384;
 
-fn align_page(n: usize) -> usize {
+fn align_page(n: usize) -> Result<usize, String> {
     let min = if n == 0 { PAGE_ALIGN } else { n };
-    (min + PAGE_ALIGN - 1) & !(PAGE_ALIGN - 1)
+    match min.checked_add(PAGE_ALIGN - 1) {
+        Some(v) => Ok(v & !(PAGE_ALIGN - 1)),
+        None => Err("jit: requested buffer size overflows usize".to_string()),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -267,17 +276,22 @@ pub struct ExecBuffer {
     ptr: *mut u8,
     len: usize,
     cap: usize,
+    writable: bool,
 }
 
 impl ExecBuffer {
     /// Allocates an executable memory buffer able to hold at least `size` bytes.
+    ///
+    /// Call [`Self::make_writable`] before [`Self::write_bytes`] (or use
+    /// [`Self::write_sealed`] to perform the full W^X cycle atomically).
     pub fn allocate(size: usize) -> Result<ExecBuffer, String> {
-        let cap = align_page(size);
+        let cap = align_page(size)?;
         let ptr = os::alloc_exec(cap)?;
         Ok(ExecBuffer {
             ptr,
             len: size,
             cap,
+            writable: false,
         })
     }
 
@@ -301,18 +315,33 @@ impl ExecBuffer {
         self.cap
     }
 
+    /// Returns `true` if the buffer is currently in the W^X writable phase.
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
     /// Transitions the buffer into writable mode (W^X write phase).
     pub fn make_writable(&mut self) -> Result<(), String> {
-        os::make_writable(self.ptr, self.cap)
+        os::make_writable(self.ptr, self.cap)?;
+        self.writable = true;
+        Ok(())
     }
 
     /// Copies `bytes` into the buffer at byte offset `off`.
     ///
-    /// Call [`Self::make_writable`] before writing and [`Self::make_executable`]
-    /// before executing code in the buffer.
+    /// Returns an error if [`Self::make_writable`] has not been called (or if
+    /// [`Self::make_executable`] has already sealed the buffer), or if
+    /// `off + bytes.len()` exceeds [`Self::capacity`].
     pub fn write_bytes(&mut self, off: usize, bytes: &[u8]) -> Result<(), String> {
-        if off + bytes.len() > self.cap {
-            return Err("jit: write exceeds ExecBuffer capacity".to_string());
+        if !self.writable {
+            return Err(
+                "jit: ExecBuffer is not writable; call make_writable() before write_bytes()"
+                    .to_string(),
+            );
+        }
+        match off.checked_add(bytes.len()) {
+            Some(end) if end <= self.cap => {}
+            _ => return Err("jit: write exceeds ExecBuffer capacity".to_string()),
         }
         unsafe {
             let dst = self.ptr.add(off);
@@ -328,7 +357,9 @@ impl ExecBuffer {
     /// Transitions the buffer into read+execute mode and flushes the CPU
     /// instruction cache.
     pub fn make_executable(&mut self) -> Result<(), String> {
-        os::make_executable(self.ptr, self.cap)
+        os::make_executable(self.ptr, self.cap)?;
+        self.writable = false;
+        Ok(())
     }
 
     /// Writes `bytes` starting at offset `0` and transitions the buffer to
@@ -352,10 +383,11 @@ impl ExecBuffer {
             cap: self.cap,
             sealed: false,
         };
-        self.write_bytes(0, bytes)?;
-        self.make_executable()?;
+        let write_res = self.write_bytes(0, bytes);
+        let exec_res = self.make_executable();
         guard.sealed = true;
-        Ok(())
+        write_res?;
+        exec_res
     }
 }
 
@@ -373,7 +405,7 @@ pub(crate) struct DataBuffer {
 
 impl DataBuffer {
     pub(crate) fn allocate(size: usize, hint_addr: usize) -> Result<DataBuffer, String> {
-        let cap = align_page(size);
+        let cap = align_page(size)?;
         let ptr = os::alloc_rw(cap, hint_addr)?;
         Ok(DataBuffer { ptr, cap })
     }
@@ -383,8 +415,9 @@ impl DataBuffer {
     }
 
     pub(crate) fn write_bytes(&mut self, off: usize, bytes: &[u8]) -> Result<(), String> {
-        if off + bytes.len() > self.cap {
-            return Err("jit: write exceeds DataBuffer capacity".to_string());
+        match off.checked_add(bytes.len()) {
+            Some(end) if end <= self.cap => {}
+            _ => return Err("jit: write exceeds DataBuffer capacity".to_string()),
         }
         unsafe {
             let dst = self.ptr.add(off);
@@ -401,5 +434,30 @@ impl DataBuffer {
 impl Drop for DataBuffer {
     fn drop(&mut self) {
         os::free_pages(self.ptr, self.cap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExecBuffer;
+
+    #[test]
+    fn exec_buffer_enforces_wx_and_bounds() {
+        let Ok(mut buf) = ExecBuffer::allocate(64) else {
+            // Unsupported platform (e.g. wasm32).
+            return;
+        };
+        assert!(!buf.is_writable());
+        assert!(buf.write_bytes(0, &[0x90]).is_err());
+
+        buf.make_writable().unwrap();
+        assert!(buf.is_writable());
+        buf.write_bytes(0, &[0x90, 0x90]).unwrap();
+        assert!(buf.write_bytes(usize::MAX, &[0x90]).is_err());
+        assert!(buf.write_bytes(buf.capacity(), &[0x90]).is_err());
+
+        buf.make_executable().unwrap();
+        assert!(!buf.is_writable());
+        assert!(buf.write_bytes(0, &[0x90]).is_err());
     }
 }

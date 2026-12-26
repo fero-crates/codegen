@@ -45,9 +45,326 @@ pub const NUM_SAVED: usize = 9;
 /// r14).
 pub const GREG: Reg = 24;
 
+/// Forwarding adapter wrapping an arena-allocated `Mut<M>` inside a real
+/// heap `Box<dyn Machine>`.
+///
+/// Dropping the `Box` frees only this 8-byte wrapper, leaving the underlying
+/// `M` owned and reclaimed by the enclosing [`crate::arena`] scope.
+struct ArenaMachine<M: Machine>(Mut<M>);
+
+impl<M: Machine> Machine for ArenaMachine<M> {
+    fn info(&self) -> TargetInfo {
+        self.0.r().info()
+    }
+    fn begin(&mut self) {
+        self.0.m().begin()
+    }
+    fn finish(&mut self) -> Code {
+        self.0.m().finish()
+    }
+    fn offset(&self) -> usize {
+        self.0.r().offset()
+    }
+    fn entry_point(&mut self) -> usize {
+        self.0.m().entry_point()
+    }
+    fn new_label(&mut self) -> Label {
+        self.0.m().new_label()
+    }
+    fn bind(&mut self, l: Label) {
+        self.0.m().bind(l)
+    }
+    fn branches_fit(&self) -> bool {
+        self.0.r().branches_fit()
+    }
+    fn long_branches(&mut self, on: bool) {
+        self.0.m().long_branches(on)
+    }
+    fn prologue(&mut self, frame: i64) {
+        self.0.m().prologue(frame)
+    }
+    fn ret(&mut self) {
+        self.0.m().ret()
+    }
+    fn prologue_saved(&mut self, frame: i64, saved: &[(Reg, i64)]) {
+        self.0.m().prologue_saved(frame, saved)
+    }
+    fn epilogue_saved(&mut self, saved: &[(Reg, i64)]) {
+        self.0.m().epilogue_saved(saved)
+    }
+    fn bare_ret(&mut self) {
+        self.0.m().bare_ret()
+    }
+    fn entry_prologue(&mut self, frame: i64) {
+        self.0.m().entry_prologue(frame)
+    }
+    fn entry_return0(&mut self) {
+        self.0.m().entry_return0()
+    }
+    fn entry_args(&mut self) {
+        self.0.m().entry_args()
+    }
+    fn mov_imm(&mut self, r: Reg, v: i64) {
+        self.0.m().mov_imm(r, v)
+    }
+    fn mov(&mut self, dst: Reg, src: Reg) {
+        self.0.m().mov(dst, src)
+    }
+    fn load(&mut self, size: i64, dst: Reg, base: Reg, off: i64) {
+        self.0.m().load(size, dst, base, off)
+    }
+    fn store(&mut self, size: i64, src: Reg, base: Reg, off: i64) {
+        self.0.m().store(size, src, base, off)
+    }
+    fn store_zero(&mut self, size: i64, base: Reg, off: i64) {
+        self.0.m().store_zero(size, base, off)
+    }
+    fn addr_of(&mut self, dst: Reg, base: Reg, off: i64) {
+        self.0.m().addr_of(dst, base, off)
+    }
+    fn add_imm(&mut self, r: Reg, v: i64) {
+        self.0.m().add_imm(r, v)
+    }
+    fn adr_sym(&mut self, dst: Reg, sym: &String) {
+        self.0.m().adr_sym(dst, sym)
+    }
+    fn mark(&mut self, kind: crate::obj::RelocKind, sym: &String) {
+        self.0.m().mark(kind, sym)
+    }
+    fn load_sym(&mut self, dst: Reg, sym: &String) {
+        self.0.m().load_sym(dst, sym)
+    }
+    fn sign_ext(&mut self, dst: Reg, src: Reg, size: i64) {
+        self.0.m().sign_ext(dst, src, size)
+    }
+    fn zero_ext(&mut self, dst: Reg, src: Reg, size: i64) {
+        self.0.m().zero_ext(dst, src, size)
+    }
+    fn arith(&mut self, op: Op, dst: Reg, a: Reg, b: Reg) {
+        self.0.m().arith(op, dst, a, b)
+    }
+    fn arith_ovf(&mut self, op: Op, signed: bool, dst: Reg, a: Reg, b: Reg, ovf: Label) {
+        self.0.m().arith_ovf(op, signed, dst, a, b, ovf)
+    }
+    fn arith_ovf_imm(
+        &mut self,
+        op: Op,
+        signed: bool,
+        size: i64,
+        dst: Reg,
+        a: Reg,
+        c: i64,
+        ovf: Label,
+    ) {
+        self.0.m().arith_ovf_imm(op, signed, size, dst, a, c, ovf)
+    }
+    fn arith_ovf32(&mut self, op: Op, signed: bool, dst: Reg, a: Reg, b: Reg, ovf: Label) {
+        self.0.m().arith_ovf32(op, signed, dst, a, b, ovf)
+    }
+    fn can_logic_imm(&self, c: i64) -> bool {
+        self.0.r().can_logic_imm(c)
+    }
+    fn logic_imm(&mut self, op: Op, dst: Reg, a: Reg, c: i64) {
+        self.0.m().logic_imm(op, dst, a, c)
+    }
+    fn arith_shifted(&mut self, op: i64, shift: i64, n: i64, dst: Reg, a: Reg, b: Reg) {
+        self.0.m().arith_shifted(op, shift, n, dst, a, b)
+    }
+    fn mul_add(&mut self, dst: Reg, a: Reg, b: Reg, c: Reg) {
+        self.0.m().mul_add(dst, a, b, c)
+    }
+    fn fload(&mut self, size: i64, f: Reg, base: Reg, off: i64) {
+        self.0.m().fload(size, f, base, off)
+    }
+    fn fstore(&mut self, size: i64, f: Reg, base: Reg, off: i64) {
+        self.0.m().fstore(size, f, base, off)
+    }
+    fn fmov(&mut self, dst: Reg, src: Reg) {
+        self.0.m().fmov(dst, src)
+    }
+    fn shift_imm(&mut self, op: Op, dst: Reg, src: Reg, n: i64) {
+        self.0.m().shift_imm(op, dst, src, n)
+    }
+    fn rotl_imm(&mut self, dst: Reg, src: Reg, n: i64) {
+        self.0.m().rotl_imm(dst, src, n)
+    }
+    fn ctz64(&mut self, dst: Reg, src: Reg) {
+        self.0.m().ctz64(dst, src)
+    }
+    fn clz64(&mut self, dst: Reg, src: Reg) {
+        self.0.m().clz64(dst, src)
+    }
+    fn bswap64(&mut self, dst: Reg, src: Reg) {
+        self.0.m().bswap64(dst, src)
+    }
+    fn add_scaled(&mut self, dst: Reg, base: Reg, index: Reg, shift: i64) {
+        self.0.m().add_scaled(dst, base, index, shift)
+    }
+    fn neg(&mut self, dst: Reg, src: Reg) {
+        self.0.m().neg(dst, src)
+    }
+    fn not(&mut self, dst: Reg, src: Reg) {
+        self.0.m().not(dst, src)
+    }
+    fn cmp(&mut self, a: Reg, b: Reg) {
+        self.0.m().cmp(a, b)
+    }
+    fn cmp_imm(&mut self, a: Reg, v: i64) {
+        self.0.m().cmp_imm(a, v)
+    }
+    fn set_cond(&mut self, dst: Reg, c: Cond) {
+        self.0.m().set_cond(dst, c)
+    }
+    fn carry_in(&mut self, c: Reg, sub: bool) {
+        self.0.m().carry_in(c, sub)
+    }
+    fn add_carry(&mut self, dst: Reg, a: Reg, b: Reg, carried: bool, sub: bool) {
+        self.0.m().add_carry(dst, a, b, carried, sub)
+    }
+    fn carry_out(&mut self, dst: Reg, sub: bool) {
+        self.0.m().carry_out(dst, sub)
+    }
+    fn branch_if(&mut self, c: Cond, l: Label) {
+        self.0.m().branch_if(c, l)
+    }
+    fn select_reg(&mut self, dst: Reg, a: Reg, b: Reg, c: Cond) {
+        self.0.m().select_reg(dst, a, b, c)
+    }
+    fn jump(&mut self, l: Label) {
+        self.0.m().jump(l)
+    }
+    fn branch_zero(&mut self, r: Reg, l: Label) {
+        self.0.m().branch_zero(r, l)
+    }
+    fn branch_non_zero(&mut self, r: Reg, l: Label) {
+        self.0.m().branch_non_zero(r, l)
+    }
+    fn fmov_to(&mut self, f: Reg, r: Reg, f64: bool) {
+        self.0.m().fmov_to(f, r, f64)
+    }
+    fn fmov_from(&mut self, r: Reg, f: Reg, f64: bool) {
+        self.0.m().fmov_from(r, f, f64)
+    }
+    fn farith(&mut self, op: Op, dst: Reg, a: Reg, b: Reg, f64: bool) {
+        self.0.m().farith(op, dst, a, b, f64)
+    }
+    fn fneg(&mut self, dst: Reg, src: Reg, f64: bool) {
+        self.0.m().fneg(dst, src, f64)
+    }
+    fn fsqrt(&mut self, dst: Reg, src: Reg, f64: bool) {
+        self.0.m().fsqrt(dst, src, f64)
+    }
+    fn fcompare(&mut self, dst: Reg, c: Cond, a: Reg, b: Reg, f64: bool) {
+        self.0.m().fcompare(dst, c, a, b, f64)
+    }
+    fn fbranch(&mut self, c: Cond, a: Reg, b: Reg, f64: bool, invert: bool, target: Label) {
+        self.0.m().fbranch(c, a, b, f64, invert, target)
+    }
+    fn int_to_float(&mut self, f: Reg, r: Reg, signed: bool, f64: bool) {
+        self.0.m().int_to_float(f, r, signed, f64)
+    }
+    fn float_to_int(&mut self, r: Reg, f: Reg, signed: bool, f64: bool) {
+        self.0.m().float_to_int(r, f, signed, f64)
+    }
+    fn float_conv(&mut self, dst: Reg, src: Reg, to_f64: bool) {
+        self.0.m().float_conv(dst, src, to_f64)
+    }
+    fn call(&mut self, sym: &String) {
+        self.0.m().call(sym)
+    }
+    fn jump_sym(&mut self, sym: &String) {
+        self.0.m().jump_sym(sym)
+    }
+    fn ret_trampoline(&mut self, target: Label, rw: i64, ws: i64, ws1: i64) {
+        self.0.m().ret_trampoline(target, rw, ws, ws1)
+    }
+    fn call_reg(&mut self, r: Reg) {
+        self.0.m().call_reg(r)
+    }
+    fn call_c(&mut self, sym: &str, fn_reg: Reg, args: &Vec<CArg>, cret: &CRet) {
+        self.0.m().call_c(sym, fn_reg, args, cret)
+    }
+    fn c_callback(&mut self, cb: &CCallback) {
+        self.0.m().c_callback(cb)
+    }
+    fn trap(&mut self) {
+        self.0.m().trap()
+    }
+    fn copy_words(&mut self, dst: Reg, src: Reg, n: i64) {
+        self.0.m().copy_words(dst, src, n)
+    }
+    fn set_tag(&mut self, tag: i64) {
+        self.0.m().set_tag(tag)
+    }
+    fn atomic_cas(&mut self, size: i64, old: Reg, new: Reg, addr: Reg) {
+        self.0.m().atomic_cas(size, old, new, addr)
+    }
+    fn set_lse_flag(&mut self, sym: &String) {
+        self.0.m().set_lse_flag(sym)
+    }
+    fn has_avx2(&mut self, dst: Reg) {
+        self.0.m().has_avx2(dst)
+    }
+    fn vload(&mut self, vbytes: i64, dst: Reg, base: Reg, off: i64) {
+        self.0.m().vload(vbytes, dst, base, off)
+    }
+    fn vstore(&mut self, vbytes: i64, src: Reg, base: Reg, off: i64) {
+        self.0.m().vstore(vbytes, src, base, off)
+    }
+    fn vmov(&mut self, vbytes: i64, dst: Reg, src: Reg) {
+        self.0.m().vmov(vbytes, dst, src)
+    }
+    fn vsplat(&mut self, vbytes: i64, elem: u8, dst: Reg, src: Reg) {
+        self.0.m().vsplat(vbytes, elem, dst, src)
+    }
+    fn varith(&mut self, vbytes: i64, elem: u8, op: Op, dst: Reg, a: Reg, b: Reg) {
+        self.0.m().varith(vbytes, elem, op, dst, a, b)
+    }
+    fn vsqrt(&mut self, vbytes: i64, elem: u8, dst: Reg, src: Reg) {
+        self.0.m().vsqrt(vbytes, elem, dst, src)
+    }
+    fn vpack2(&mut self, elem: u8, dst: Reg, lo: Reg, hi: Reg) {
+        self.0.m().vpack2(elem, dst, lo, hi)
+    }
+    fn vextract(&mut self, elem: u8, lane: i64, dst: Reg, src: Reg) {
+        self.0.m().vextract(elem, lane, dst, src)
+    }
+    fn vfma(&mut self, vbytes: i64, elem: u8, dst: Reg, acc: Reg, a: Reg, b: Reg) {
+        self.0.m().vfma(vbytes, elem, dst, acc, a, b)
+    }
+    fn vreduce_add(&mut self, vbytes: i64, elem: u8, dst: Reg, src: Reg) {
+        self.0.m().vreduce_add(vbytes, elem, dst, src)
+    }
+    fn vzeroupper(&mut self) {
+        self.0.m().vzeroupper()
+    }
+    fn atomic_add(&mut self, size: i64, dst: Reg, delta: Reg, addr: Reg) {
+        self.0.m().atomic_add(size, dst, delta, addr)
+    }
+    fn atomic_load(&mut self, size: i64, dst: Reg, addr: Reg) {
+        self.0.m().atomic_load(size, dst, addr)
+    }
+    fn atomic_store(&mut self, size: i64, src: Reg, addr: Reg) {
+        self.0.m().atomic_store(size, src, addr)
+    }
+    fn fence(&mut self) {
+        self.0.m().fence()
+    }
+    fn memory_copy(&mut self, dst: Reg, src: Reg, n: Reg) {
+        self.0.m().memory_copy(dst, src, n)
+    }
+    fn memory_fill(&mut self, dst: Reg, val: Reg, n: Reg) {
+        self.0.m().memory_fill(dst, val, n)
+    }
+}
+
 /// Wraps an arena-allocated machine handle as a `Mut<Box<dyn Machine>>`.
+///
+/// The returned `Box` owns only a lightweight forwarding handle to `m`, so
+/// dropping it when [`crate::arena::scope`] exits does not deallocate the
+/// arena-backed `M`.
 pub fn into_machine<M: Machine + 'static>(m: Mut<M>) -> Mut<Box<dyn Machine>> {
-    let b: Box<dyn Machine> = unsafe { Box::from_raw(m.as_ptr()) };
+    let b: Box<dyn Machine> = Box::new(ArenaMachine(m));
     alloc_mut(b)
 }
 /// Registers the SSA backend allocates that calls clobber besides CTX,
@@ -629,5 +946,36 @@ pub trait RtRoutines: Machine {
     /// it calls resume().
     fn idle(&mut self) {
         self.trap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{V1, into_machine};
+    use crate::{arena, mach};
+
+    #[test]
+    fn into_machine_safe_in_arena_scope() {
+        arena::scope(|| {
+            let arm = mach::arm64::new_machine(false, true);
+            let mut m = into_machine(arm);
+            assert_eq!(m.info().arch, "arm64");
+            m.begin();
+            m.mov_imm(V1, 42);
+            m.bare_ret();
+            let code = m.finish();
+            assert!(code.err.is_empty());
+            assert!(!code.code.is_empty());
+
+            let x64 = mach::amd64::new_machine(false);
+            let mut m2 = into_machine(x64);
+            assert_eq!(m2.info().arch, "amd64");
+            m2.begin();
+            m2.mov_imm(V1, 7);
+            m2.bare_ret();
+            let code2 = m2.finish();
+            assert!(code2.err.is_empty());
+            assert!(!code2.code.is_empty());
+        });
     }
 }

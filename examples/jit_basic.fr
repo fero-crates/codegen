@@ -1,0 +1,103 @@
+//! In-memory JIT compilation example using `FunctionBuilder` and `JitModule`.
+//!
+//! Demonstrates:
+//! - Loops with automatic SSA variable promotion (`declare_var` / `def_var` / `use_var`)
+//! - Host `extern "C"` callback registration (`define_extern_fn`)
+//! - Read-only and writable static data (`define_rodata` / `define_data`)
+//!
+//! Run with:
+//! ```sh
+//! fero run --example jit_basic
+//! ```
+
+#[cfg(feature = "jit")]
+mod app {
+    use codegen::prelude::*;
+
+    extern "C" fn host_scale_add(a: i64, b: i64, scale: i64) -> i64 {
+        a * scale + b
+    }
+
+    fn build_sum_to() -> Function {
+        let mut fb = Function::builder("sum_to", Signature::new(vec![Type::I64], Type::I64));
+        let n = fb.param(0);
+        let v_i = fb.declare_var(Type::I64);
+        let v_acc = fb.declare_var(Type::I64);
+        let zero = fb.iconst(Type::I64, 0);
+        fb.def_var(v_i, zero);
+        fb.def_var(v_acc, zero);
+
+        let hdr = fb.create_block();
+        let body = fb.create_block();
+        let exit = fb.create_block();
+        fb.jump(hdr);
+
+        fb.switch_to_block(hdr);
+        let cur_i = fb.use_var(v_i);
+        let cond = fb.icmp_sle(cur_i, n);
+        fb.br_if(cond, body, exit);
+
+        fb.switch_to_block(body);
+        let cur_acc = fb.use_var(v_acc);
+        let next_acc = fb.add(cur_acc, cur_i);
+        let one = fb.iconst(Type::I64, 1);
+        let next_i = fb.add(cur_i, one);
+        fb.def_var(v_acc, next_acc);
+        fb.def_var(v_i, next_i);
+        fb.jump(hdr);
+
+        fb.switch_to_block(exit);
+        let res = fb.use_var(v_acc);
+        fb.ret(res);
+        fb.build()
+    }
+
+    fn build_step_and_scale() -> Function {
+        let host_sig = Signature::new(vec![Type::I64, Type::I64, Type::I64], Type::I64);
+        let mut fb =
+            Function::builder("step_and_scale", Signature::new(vec![Type::I64], Type::I64));
+        let ro_ptr = fb.symbol_addr("step_const");
+        let step = fb.load(Type::I64, ro_ptr, 0);
+        let rw_ptr = fb.symbol_addr("counter");
+        let cur = fb.load(Type::I64, rw_ptr, 0);
+        let next = fb.add(cur, step);
+        fb.store(next, rw_ptr, 0);
+
+        let three = fb.iconst(Type::I64, 3);
+        let out = fb
+            .call_extern("host_scale_add", &host_sig, &[next, fb.param(0), three])
+            .unwrap();
+        fb.ret(out);
+        fb.build()
+    }
+
+    pub(super) fn run() {
+        let mut jit = JitModule::new();
+        jit.define_extern_fn("host_scale_add", host_scale_add as usize);
+        jit.define_rodata("step_const", &5i64.to_le_bytes(), 8);
+        jit.define_data("counter", &10i64.to_le_bytes(), 8);
+        jit.define_function(build_sum_to());
+        jit.define_function(build_step_and_scale());
+
+        let code = jit.finalize().unwrap();
+        let sum_to: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(code.get_fn_ptr("sum_to").unwrap()) };
+        let step_and_scale: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(code.get_fn_ptr("step_and_scale").unwrap()) };
+
+        println!("JIT code size: {} bytes", code.code_size());
+        println!("sum_to(100) = {}", sum_to(100));
+        println!("step_and_scale(2) #1 = {}", step_and_scale(2));
+        println!("step_and_scale(2) #2 = {}", step_and_scale(2));
+    }
+}
+
+#[cfg(feature = "jit")]
+fn main() {
+    app::run();
+}
+
+#[cfg(not(feature = "jit"))]
+fn main() {
+    println!("Enable the `jit` feature to run this example.");
+}

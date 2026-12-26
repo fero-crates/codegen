@@ -510,6 +510,8 @@ fn alloc_blocks(
 
 // Block bi (done: by block, its place in the order, -1 if not visited yet;
 // live_in: all false).
+// Internal hot-path register allocator helper taking split mutable/immutable
+// scratch buffers directly to avoid wrapper overhead.
 #[allow(too_many_arguments)]
 fn alloc_block(
     f: Mut<Func>,

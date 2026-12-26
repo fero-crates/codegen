@@ -5,6 +5,26 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// RAII guard ensuring all spawned worker threads exit and are joined before
+/// the stack-borrowed closure `f` in [`par_for`] can be dropped (including on
+/// panic/unwinding).
+struct JoinGuard {
+    handles: Vec<std::thread::JoinHandle<()>>,
+    next: Arc<AtomicUsize>,
+    n: usize,
+}
+
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        // Stop remaining workers from claiming new chunks during early unwind.
+        self.next.store(self.n, Ordering::Relaxed);
+        let handles = std::mem::replace(&mut self.handles, Vec::new());
+        for h in handles.into_iter() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Runs `f(i)` for `i` in `0..n`, splitting into chunks of size `chunk` across
 /// available CPU threads (runs inline when `n <= chunk` or on single-core/wasm).
 pub(crate) fn par_for<F: Fn(usize) + Sync>(n: usize, chunk: usize, f: F) {
@@ -31,11 +51,15 @@ pub(crate) fn par_for<F: Fn(usize) + Sync>(n: usize, chunk: usize, f: F) {
     let next = Arc::new(AtomicUsize::new(0));
     let scope = crate::arena::current_scope();
     let f_ptr = (&f as *const F) as usize;
-    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(workers - 1);
+    let mut guard = JoinGuard {
+        handles: Vec::with_capacity(workers - 1),
+        next: next.clone(),
+        n,
+    };
     let mut w = 1usize;
     while w < workers {
         let next_w = next.clone();
-        handles.push(std::thread::spawn(move || {
+        guard.handles.push(std::thread::spawn(move || {
             let _sg = crate::arena::enter_worker_scope(scope);
             let fp = unsafe { &*(f_ptr as *const F) };
             loop {
@@ -65,7 +89,49 @@ pub(crate) fn par_for<F: Fn(usize) + Sync>(n: usize, chunk: usize, f: F) {
             i += 1;
         }
     }
+    // Join all workers explicitly so any worker panic is propagated once every
+    // thread has finished accessing `f_ptr`.
+    let handles = std::mem::replace(&mut guard.handles, Vec::new());
+    let mut worker_panic: Option<std::boxed::Box<dyn std::any::Any + Send>> = None;
     for h in handles.into_iter() {
-        let _ = h.join();
+        if let Err(payload) = h.join() {
+            if worker_panic.is_none() {
+                worker_panic = Some(payload);
+            }
+        }
+    }
+    if let Some(payload) = worker_panic {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::par_for;
+
+    #[test]
+    fn par_for_sums_all_indices() {
+        let sum = AtomicUsize::new(0);
+        par_for(128, 4, |i| {
+            sum.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 127 * 128 / 2);
+    }
+
+    #[test]
+    fn par_for_joins_workers_on_panic() {
+        let seen = AtomicUsize::new(0);
+        let res = std::panic::catch_unwind(|| {
+            par_for(64, 1, |i| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                if i == 7 {
+                    panic!("deliberate test panic");
+                }
+            });
+        });
+        assert!(res.is_err());
+        assert!(seen.load(Ordering::Relaxed) >= 1);
     }
 }

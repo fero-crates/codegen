@@ -4,14 +4,42 @@
 //! `codegen` is a zero-dependency library crate providing:
 //!
 //! - **High-Level IR & AOT/JIT API** (`aot` / `jit` features): [`FunctionBuilder`], [`Function`],
-//!   [`Signature`], [`Type`], [`Target`], [`AotModule`], and [`jit::JitModule`]
+//!   [`Signature`], [`Type`], [`Target`], [`AotModule`], [`jit::JitModule`], and [`prelude`]
 //! - **SSA IR, Optimizer & Register Allocator** (`ssa` feature): [`ssa`], [`mach`]
 //! - **Native Linkers** (`link` feature): Mach-O, ELF, PE/COFF, and WebAssembly
 //! - **Encoders, Assemblers & Object Model**: [`enc`], [`asm`], [`obj`], [`dwarf`], [`merge`]
 //!
+//! # Feature Flags
+//!
+//! - `default = ["aot", "jit"]`
+//! - `ssa`: SSA IR, optimizer passes, greedy register allocator, and target backends
+//! - `link`: built-in Mach-O, ELF, PE/COFF, and WebAssembly linkers
+//! - `aot`: high-level IR builder and [`AotModule`] (enables `ssa`, `link`)
+//! - `jit`: high-level IR builder and W^X [`jit::JitModule`] (enables `ssa`)
+//!
 //! # Quick Start
 //!
-//! Assemble native machine code directly (available with `--no-default-features`):
+//! Build a function with [`FunctionBuilder`] and execute it in memory via
+//! [`jit::JitModule`] (requires the default `jit` feature; see [`jit::JitModule`]
+//! and [`AotModule`] for compiled doctests):
+//!
+//! ```fero,ignore
+//! use codegen::prelude::*;
+//!
+//! let mut fb = Function::builder("add", Signature::new(vec![Type::I64, Type::I64], Type::I64));
+//! let sum = fb.add(fb.param(0), fb.param(1));
+//! fb.ret(sum);
+//!
+//! let mut jit = JitModule::new();
+//! jit.define_function(fb.build());
+//! let code = jit.finalize().unwrap();
+//! let add: extern "C" fn(i64, i64) -> i64 =
+//!     unsafe { std::mem::transmute(code.get_fn_ptr("add").unwrap()) };
+//! assert_eq!(add(20, 22), 42);
+//! ```
+//!
+//! The low-level assembler is also available without default features
+//! (`--no-default-features`):
 //!
 //! ```fero
 //! let funcs = codegen::asm::assemble("arm64", "ret_42:\n    mov x0, #42\n    ret\n").unwrap();
@@ -19,9 +47,6 @@
 //! assert_eq!(funcs[0].name, "ret_42");
 //! assert_eq!(funcs[0].code.len(), 8);
 //! ```
-//!
-//! For high-level SSA IR compilation, see [`jit::JitModule`] (in-memory JIT execution)
-//! and [`AotModule`] (standalone native executables).
 
 pub mod arena;
 pub mod asm;
@@ -56,3 +81,19 @@ pub use emit::AotModule;
 
 #[cfg(feature = "jit")]
 pub mod jit;
+
+/// Curated re-exports of the high-level IR builder, AOT, and JIT types.
+///
+/// Import with `use codegen::prelude::*;` when building functions with
+/// [`crate::FunctionBuilder`] for [`crate::AotModule`] or
+/// [`crate::jit::JitModule`].
+pub mod prelude {
+    #[cfg(any(feature = "aot", feature = "jit"))]
+    pub use crate::builder::{
+        BlockId, Function, FunctionBuilder, Signature, StackSlot, Target, Type, ValueId, VarId,
+    };
+    #[cfg(feature = "aot")]
+    pub use crate::emit::AotModule;
+    #[cfg(feature = "jit")]
+    pub use crate::jit::{JitCode, JitModule};
+}

@@ -14,7 +14,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          # - macos-latest
+          - macos-latest
           - windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,8 +46,13 @@ jobs:
           fero check --no-default-features --features jit -D warnings
           fero check --all-targets --all-features -D warnings
 
+      - name: Check js-wasm32 cross-compilation
+        if: runner.os == 'Linux'
+        run: fero check --target js-wasm32 --all-features -D warnings
+
       - name: Run tests
         run: |
+          fero test --no-default-features
           fero test --no-default-features --features jit
           fero test --no-default-features --features aot
           fero test --all-features

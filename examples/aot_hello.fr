@@ -1,0 +1,119 @@
+//! Ahead-of-Time (AOT) standalone executable linking example.
+//!
+//! Builds a multi-function program with `FunctionBuilder`, links it into a
+//! standalone native binary for the host OS via `AotModule` (Mach-O, ELF, or
+//! PE/COFF with zero external linker), and executes it asynchronously.
+//!
+//! Run with:
+//! ```sh
+//! fero run --example aot_hello
+//! ```
+
+#[cfg(feature = "aot")]
+mod app {
+    use codegen::prelude::*;
+
+    fn build_fib(name: &str) -> Function {
+        let mut fb = Function::builder(name, Signature::new(vec![Type::I64], Type::I64));
+        let n = fb.param(0);
+        let two = fb.iconst(Type::I64, 2);
+        let is_base = fb.icmp_slt(n, two);
+
+        let base_blk = fb.create_block();
+        let rec_blk = fb.create_block();
+        fb.br_if(is_base, base_blk, rec_blk);
+
+        fb.switch_to_block(base_blk);
+        fb.ret(n);
+
+        fb.switch_to_block(rec_blk);
+        let one = fb.iconst(Type::I64, 1);
+        let n1 = fb.sub(n, one);
+        let n2 = fb.sub(n, two);
+        let f1 = fb.call(name, &[n1], Type::I64).unwrap();
+        let f2 = fb.call(name, &[n2], Type::I64).unwrap();
+        let sum = fb.add(f1, f2);
+        fb.ret(sum);
+        fb.build()
+    }
+
+    fn build_main() -> Function {
+        // Returns `(fib(10) - 13) as i32` == 42 as the process exit code.
+        let mut fb = Function::builder("main", Signature::new(Vec::new(), Type::I32));
+        let ten = fb.iconst(Type::I64, 10);
+        let f10 = fb.call("fib", &[ten], Type::I64).unwrap();
+        let thirteen = fb.iconst(Type::I64, 13);
+        let diff = fb.sub(f10, thirteen);
+        let rc = fb.trunc(diff, Type::I32);
+        fb.ret(rc);
+        fb.build()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn chmod_x(path: &std::path::Path) {
+        let _ = std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(path)
+            .status()
+            .await;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    async fn chmod_x(_path: &std::path::Path) {}
+
+    #[cfg(target_os = "windows")]
+    fn exe_suffix() -> &'static str {
+        ".exe"
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn exe_suffix() -> &'static str {
+        ""
+    }
+
+    fn temp_exe_path() -> std::path::PathBuf {
+        let name = format!("fero_codegen_aot_hello_{}{}", std::process::id(), exe_suffix());
+        std::env::temp_dir().join(name)
+    }
+
+    pub(super) async fn run() {
+        let target = Target::host();
+        if !target.is_macos() && !target.is_linux() && !target.is_windows() {
+            let mut aot = AotModule::new(Target::linux_x64());
+            aot.define_function(build_fib("fib"));
+            aot.define_function(build_main());
+            let elf = aot.link_executable("aot_hello").unwrap();
+            println!("Cross-linked Linux x86-64 ELF binary ({} bytes)", elf.len());
+            return;
+        }
+
+        let mut aot = AotModule::new(target.clone());
+        aot.define_function(build_fib("fib"));
+        aot.define_function(build_main());
+        let exe_bytes = aot.link_executable("aot_hello").unwrap();
+        println!(
+            "Linked standalone {}-{} executable ({} bytes)",
+            target.os(),
+            target.arch(),
+            exe_bytes.len()
+        );
+
+        let path = temp_exe_path();
+        std::fs::write(&path, exe_bytes.as_slice()).unwrap();
+        chmod_x(&path).await;
+
+        let status = std::process::Command::new(&path).status().await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        println!("Executable exited with code: {:?}", status.code());
+    }
+}
+
+#[cfg(feature = "aot")]
+async fn main() {
+    app::run().await;
+}
+
+#[cfg(not(feature = "aot"))]
+fn main() {
+    println!("Enable the `aot` feature to run this example.");
+}

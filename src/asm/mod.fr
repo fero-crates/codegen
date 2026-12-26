@@ -22,32 +22,66 @@ use crate::obj::Reloc;
 /// An assembled function: its code and the relocations in it (offsets
 /// from its start).
 pub struct Func {
+    /// Function label name.
     pub name: String,
+    /// Assembled machine code bytes.
     pub code: Vec<u8>,
+    /// Relocations referencing symbols from `code` (offsets relative to `code[0]`).
     pub relocs: Vec<Reloc>,
-    /// The line of its label.
+    /// The 1-based source line of its label.
     pub line: u32,
 }
 
-/// An error at a line of the source.
-#[derive(Debug)]
+/// An error produced while parsing or assembling `.s` source.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
+    /// 1-based source line number (`0` for non-line-specific errors such as an
+    /// unsupported target architecture).
     pub line: u32,
+    /// Human-readable error description.
     pub msg: String,
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.line > 0 {
+            write!(f, "line {}: {}", self.line, self.msg)
+        } else {
+            f.write_str(self.msg.as_str())
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// One statement: a label, a directive or an instruction (its mnemonic in
 /// lower case and its operands as written).
 #[derive(Clone)]
 pub struct Stmt {
+    /// 1-based source line number.
     pub line: u32,
+    /// Label name (empty if this statement is an instruction or directive).
     pub label: String,
+    /// Lowercased mnemonic or directive (empty if this statement is a label).
     pub op: String,
+    /// Operand strings split at top-level commas.
     pub args: Vec<String>,
 }
 
-/// Assembles src (a .s file) for arch ("arm64" or "amd64").
+/// Assembles `src` (a `.s` file) for `arch` (`"arm64"` or `"amd64"`).
+///
+/// Returns an error if `arch` is unsupported or if `src` contains syntax or
+/// encoding errors.
 pub fn assemble(arch: &str, src: &str) -> Result<Vec<Func>, Vec<Error>> {
+    if arch != "arm64" && arch != "amd64" {
+        return Err(vec![Error {
+            line: 0,
+            msg: format!(
+                "unsupported architecture `{}` (expected \"arm64\" or \"amd64\")",
+                arch
+            ),
+        }]);
+    }
     let stmts = match split(src) {
         Ok(s) => s,
         Err(e) => {
@@ -355,5 +389,24 @@ mod tests {
         }
         src.push_str("    tbnz x0, #3, .t\n    ret\n");
         assert!(asm::assemble("arm64", src.as_str()).is_err());
+    }
+
+    #[test]
+    fn reject_unknown_arch_and_display_error() {
+        let Err(errs) = asm::assemble("riscv64", "f:\n    ret\n") else {
+            panic!("expected error for unsupported architecture");
+        };
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].line, 0);
+        assert!(errs[0].msg.contains("unsupported architecture"));
+        assert_eq!(errs[0].to_string(), errs[0].msg);
+
+        let line_err = asm::Error {
+            line: 12,
+            msg: "unknown instruction".to_string(),
+        };
+        assert_eq!(line_err.to_string(), "line 12: unknown instruction");
+        let err_ref: &dyn std::error::Error = &line_err;
+        assert!(err_ref.source().is_none());
     }
 }

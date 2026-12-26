@@ -3,34 +3,39 @@
 
 // --- Little-endian / DWARF byte helpers --------------------------------------
 
+/// Appends a little-endian 16-bit integer to `b`.
 pub fn put16(b: &mut Vec<u8>, v: u16) {
     b.push(v as u8);
     b.push((v >> 8) as u8);
 }
 
+/// Appends a little-endian 32-bit integer to `b`.
 pub fn put32(b: &mut Vec<u8>, v: u32) {
     for i in 0..4 {
         b.push((v >> (8 * i) as u32) as u8);
     }
 }
 
+/// Appends a little-endian 64-bit integer to `b`.
 pub fn put64(b: &mut Vec<u8>, v: u64) {
     put32(b, v as u32);
     put32(b, (v >> 32) as u32);
 }
 
+/// Overwrites 4 bytes at `b[at..at + 4]` with a little-endian 32-bit integer.
 pub fn set32(b: &mut Vec<u8>, at: usize, v: u32) {
     for i in 0..4 {
         b[at + i] = (v >> (8 * i) as u32) as u8;
     }
 }
 
-/// s and a 0.
+/// Appends `s` followed by a trailing NUL (`0`) byte.
 pub fn put_cstr(b: &mut Vec<u8>, s: &str) {
     b.extend_from_slice(s.as_bytes());
     b.push(0);
 }
 
+/// Appends `v0` encoded as unsigned LEB128.
 pub fn put_uleb(b: &mut Vec<u8>, v0: u64) {
     let mut v = v0;
     loop {
@@ -47,11 +52,17 @@ pub fn put_uleb(b: &mut Vec<u8>, v0: u64) {
 // --- WebAssembly LEB128 & globals --------------------------------------------
 
 // The globals (link::wasm defines them in this order, all mutable i64).
+/// WebAssembly global index for the stack pointer (`SP`).
 pub const G_SP: u32 = 0;
+/// WebAssembly global index for the frame pointer (`FP`).
 pub const G_FP: u32 = 1;
+/// WebAssembly global index for the current goroutine/task register (`G`).
 pub const G_G: u32 = 2;
+/// WebAssembly global index for the closure context register (`CTX`).
 pub const G_CTX: u32 = 3;
+/// WebAssembly global index for the return slot pointer (`RET`).
 pub const G_RET: u32 = 4;
+/// WebAssembly global index for the caller location pointer (`LOC`).
 pub const G_LOC: u32 = 5;
 /// The PC a call passes: where the caller goes on (its return address).
 pub const G_RA: u32 = 6;
@@ -65,17 +76,21 @@ pub const G_TARGET: u32 = 9;
 pub const G_REASON: u32 = 10;
 /// morestack's need (the stub's I1).
 pub const G_NEED: u32 = 11;
-/// Where _fero_idle was called (resume() goes on there).
+/// Stack pointer saved when `_fero_idle` yielded (`resume()` restores it).
 pub const G_IDLE_SP: u32 = 12;
+/// Frame pointer saved when `_fero_idle` yielded (`resume()` restores it).
 pub const G_IDLE_FP: u32 = 13;
+/// Program counter saved when `_fero_idle` yielded (`resume()` resumes there).
 pub const G_IDLE_PC: u32 = 14;
 /// What _fero_idle asked JS: milliseconds to wait (-1: until an event).
 pub const G_WAIT: u32 = 15;
 /// How many prologues ran since the run loop last resumed a frame: the
 /// depth of the engine's own stack, which is small (V8: about 1 MiB).
 pub const G_DEPTH: u32 = 16;
+/// Total number of WebAssembly globals defined by the linker.
 pub const NUM_GLOBALS: u32 = 17;
 
+/// Appends `v` encoded as unsigned LEB128.
 pub fn uleb(out: &mut Vec<u8>, v: u64) {
     let mut x = v;
     loop {
@@ -89,6 +104,7 @@ pub fn uleb(out: &mut Vec<u8>, v: u64) {
     }
 }
 
+/// Appends `v` encoded as signed LEB128.
 pub fn sleb(out: &mut Vec<u8>, v: i64) {
     let mut x = v;
     loop {
@@ -116,6 +132,7 @@ pub fn put_uleb_n(out: &mut Vec<u8>, at: usize, v: u64, n: usize) {
     }
 }
 
+/// Encodes signed `v` in exactly `n` LEB128 bytes at `out[at..at + n]`.
 pub fn put_sleb_n(out: &mut Vec<u8>, at: usize, v: i64, n: usize) {
     let mut x = v;
     for i in 0..n {
@@ -146,17 +163,27 @@ pub fn get_sleb_n(b: &[u8], at: usize, n: usize) -> i64 {
 /// The type of a value: its width and register class, and whether the
 /// collector must see it (PTR).
 pub type Ty = u8;
+/// Void / unit SSA type (no runtime value).
 pub const T_VOID: Ty = 0;
+/// Boolean SSA type (1 byte).
 pub const T_BOOL: Ty = 1;
+/// 8-bit integer SSA type.
 pub const T_I8: Ty = 2;
+/// 16-bit integer SSA type.
 pub const T_I16: Ty = 3;
+/// 32-bit integer SSA type.
 pub const T_I32: Ty = 4;
+/// 64-bit integer SSA type.
 pub const T_I64: Ty = 5;
+/// 32-bit IEEE-754 floating-point SSA type.
 pub const T_F32: Ty = 6;
+/// 64-bit IEEE-754 floating-point SSA type.
 pub const T_F64: Ty = 7;
 /// A pointer the collector follows (references and raw pointers).
 pub const T_PTR: Ty = 8;
+/// SSA memory state token.
 pub const T_MEM: Ty = 9;
+/// CPU condition flags pseudo-value.
 pub const T_FLAGS: Ty = 10;
 /// Two results (a value and the memory), taken apart with Select0/Select1.
 pub const T_TUPLE: Ty = 11;

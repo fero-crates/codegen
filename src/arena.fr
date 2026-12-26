@@ -5,8 +5,23 @@
 //! a compilation. `Ref<T>` (immutable) and `Mut<T>` (mutable) are `Copy`
 //! non-null pointers bump-allocated out of thread-local 256 KB chunks;
 //! dereferencing them accesses the underlying node directly via `Deref` /
-//! `DerefMut`. Inside `arena::scope`, all chunks and drop glue are reclaimed
+//! `DerefMut`. Inside [`scope`], all chunks and drop glue are reclaimed
 //! when the scope exits.
+//!
+//! # Safety Invariants
+//!
+//! This module is a low-level compiler-internal arena. Callers using it
+//! directly must uphold three invariants:
+//!
+//! 1. **Scope lifetime**: Handles (`Ref<T>`, `Mut<T>`) and `&'static str` slices returned by
+//!    [`alloc_str`] inside [`scope`] must not be dereferenced after the enclosing [`scope`]
+//!    returns.
+//! 2. **Aliasing**: `Mut<T>` is `Copy` to allow cyclic compiler graphs; callers must not create
+//!    simultaneously live overlapping `&mut T` references to the same node (e.g. via [`Mut::m`]) or
+//!    mutate a node concurrently from multiple threads without external synchronization.
+//! 3. **Cross-thread sharing**: `Ref<T>` and `Mut<T>` implement `Send` and `Sync` unconditionally
+//!    for compiler IR parallelism; callers must ensure worker threads only access disjoint mutable
+//!    partitions or immutable nodes.
 
 use std::{
     alloc::{self, Layout},
@@ -373,7 +388,13 @@ pub fn alloc_box<T>(v: T) -> Mut<T> {
     Mut { _ptr: p }
 }
 
-/// Frees a handle allocated with `alloc_box`.
+/// Frees a handle allocated with [`alloc_box`].
+///
+/// # Safety Discipline
+///
+/// `m` must have been returned by [`alloc_box`], must not have been freed
+/// previously, and no live references or handles to it may be dereferenced
+/// afterward.
 pub fn free_box<T>(m: Mut<T>) {
     if SCOPE_ACTIVE.load(AtomicOrdering::Relaxed) > 0 {
         let sid = CURRENT_SCOPE.with(|c| c.get());
@@ -387,7 +408,11 @@ pub fn free_box<T>(m: Mut<T>) {
     }
 }
 
-/// Allocates `s` in the bump arena and returns a `&'static str`.
+/// Allocates `s` in the bump arena and returns a string slice.
+///
+/// Outside [`scope`] the slice lives for the process lifetime; inside
+/// [`scope`] the backing chunk is freed when the scope exits, so callers must
+/// not retain the returned `&'static str` past the end of the scope.
 pub fn alloc_str(s: String) -> &'static str {
     let n = s.len();
     if n == 0 {

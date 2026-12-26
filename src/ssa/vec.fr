@@ -151,6 +151,7 @@ fn emit2(
     add_value(b, v)
 }
 
+// Internal 3-operand SSA builder helper mirroring `emit1`/`emit2`.
 #[allow(too_many_arguments)]
 fn emit3(
     mut f: Mut<Func>,

@@ -1,0 +1,149 @@
+//! Benchmarks for `codegen`'s assembler, SSA/regalloc JIT pipeline, and AOT
+//! linker.
+//!
+//! Run with:
+//! ```sh
+//! fero bench
+//! ```
+
+use std::bench::{Bencher, black_box};
+
+const ARM64_SAMPLE: &str = "sum_loop:\n    mov x0, #0\n    mov x1, #0\n.loop:\n    cmp x1, x2\n    b.ge .done\n    add x0, x0, x1\n    add x1, x1, #1\n    b .loop\n.done:\n    ret\nbit_mix:\n    eor x0, x0, x1\n    lsl x2, x0, #7\n    lsr x3, x0, #5\n    orr x0, x2, x3\n    add x0, x0, #42\n    ret\n";
+
+const AMD64_SAMPLE: &str = "sum_loop:\n    xor eax, eax\n    xor ecx, ecx\n.loop:\n    cmp rcx, rdi\n    jge .done\n    add rax, rcx\n    add rcx, 1\n    jmp .loop\n.done:\n    ret\nbit_mix:\n    xor rax, rdi\n    lea rcx, [rax + rdi*2 + 8]\n    and rcx, -16\n    add rax, rcx\n    ret\n";
+
+#[bench]
+fn bench_asm_arm64(b: &mut Bencher) {
+    b.set_bytes(ARM64_SAMPLE.len() as u64);
+    b.iter(|| {
+        let funcs = codegen::asm::assemble("arm64", ARM64_SAMPLE).unwrap();
+        black_box(funcs.len())
+    });
+}
+
+#[bench]
+fn bench_asm_amd64(b: &mut Bencher) {
+    b.set_bytes(AMD64_SAMPLE.len() as u64);
+    b.iter(|| {
+        let funcs = codegen::asm::assemble("amd64", AMD64_SAMPLE).unwrap();
+        black_box(funcs.len())
+    });
+}
+
+#[cfg(any(feature = "jit", feature = "aot"))]
+fn build_fib_func(name: &str) -> codegen::Function {
+    use codegen::{Function, Signature, Type};
+
+    let mut fb = Function::builder(name, Signature::new(vec![Type::I64], Type::I64));
+    let n = fb.param(0);
+    let two = fb.iconst(Type::I64, 2);
+    let is_base = fb.icmp_slt(n, two);
+
+    let base_blk = fb.create_block();
+    let rec_blk = fb.create_block();
+    fb.br_if(is_base, base_blk, rec_blk);
+
+    fb.switch_to_block(base_blk);
+    fb.ret(n);
+
+    fb.switch_to_block(rec_blk);
+    let one = fb.iconst(Type::I64, 1);
+    let n1 = fb.sub(n, one);
+    let n2 = fb.sub(n, two);
+    let f1 = fb.call(name, &[n1], Type::I64).unwrap();
+    let f2 = fb.call(name, &[n2], Type::I64).unwrap();
+    let sum = fb.add(f1, f2);
+    fb.ret(sum);
+    fb.build()
+}
+
+#[cfg(feature = "jit")]
+fn build_sum_slice_func() -> codegen::Function {
+    use codegen::{Function, Signature, Type};
+
+    let mut fb = Function::builder(
+        "sum_slice",
+        Signature::new(vec![Type::Ptr, Type::I64], Type::I64),
+    );
+    let ptr = fb.param(0);
+    let len = fb.param(1);
+    let v_i = fb.declare_var(Type::I64);
+    let v_acc = fb.declare_var(Type::I64);
+    let zero = fb.iconst(Type::I64, 0);
+    fb.def_var(v_i, zero);
+    fb.def_var(v_acc, zero);
+
+    let hdr = fb.create_block();
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    fb.jump(hdr);
+
+    fb.switch_to_block(hdr);
+    let i = fb.use_var(v_i);
+    let cond = fb.icmp_slt(i, len);
+    fb.br_if(cond, body, exit);
+
+    fb.switch_to_block(body);
+    let eight = fb.iconst(Type::I64, 8);
+    let byte_off = fb.mul(i, eight);
+    let elem_ptr = fb.ptr_add(ptr, byte_off);
+    let elem = fb.load(Type::I64, elem_ptr, 0);
+    let acc = fb.use_var(v_acc);
+    let next_acc = fb.add(acc, elem);
+    let one = fb.iconst(Type::I64, 1);
+    let next_i = fb.add(i, one);
+    fb.def_var(v_acc, next_acc);
+    fb.def_var(v_i, next_i);
+    fb.jump(hdr);
+
+    fb.switch_to_block(exit);
+    let out = fb.use_var(v_acc);
+    fb.ret(out);
+    fb.build()
+}
+
+#[cfg(feature = "jit")]
+#[bench]
+fn bench_jit_compile_fib(b: &mut Bencher) {
+    let fib = build_fib_func("fib");
+    b.iter(|| {
+        let mut jit = codegen::jit::JitModule::new();
+        jit.define_function(fib.clone());
+        let code = jit.finalize().unwrap();
+        black_box(code.code_size())
+    });
+}
+
+#[cfg(feature = "jit")]
+#[bench]
+fn bench_jit_compile_loop_vars(b: &mut Bencher) {
+    let func = build_sum_slice_func();
+    b.iter(|| {
+        let mut jit = codegen::jit::JitModule::new();
+        jit.define_function(func.clone());
+        let code = jit.finalize().unwrap();
+        black_box(code.code_size())
+    });
+}
+
+#[cfg(feature = "aot")]
+#[bench]
+fn bench_aot_link_elf_x64(b: &mut Bencher) {
+    use codegen::{AotModule, Function, Signature, Target, Type};
+
+    let fib = build_fib_func("fib");
+    let mut m = Function::builder("main", Signature::new(Vec::new(), Type::I32));
+    let ten = m.iconst(Type::I64, 10);
+    let f10 = m.call("fib", &[ten], Type::I64).unwrap();
+    let rc = m.trunc(f10, Type::I32);
+    m.ret(rc);
+    let main_fn = m.build();
+
+    b.iter(|| {
+        let mut aot = AotModule::new(Target::linux_x64());
+        aot.define_function(fib.clone());
+        aot.define_function(main_fn.clone());
+        let elf = aot.link_executable("bench_elf").unwrap();
+        black_box(elf.len())
+    });
+}

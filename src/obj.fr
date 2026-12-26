@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::arena::{Mut, alloc_mut};
 
+/// Object section index (`TEXT`, `RO_DATA`, `DATA_CONST`, or `DATA`).
 pub type Section = usize;
 /// Code.
 pub const TEXT: Section = 0;
@@ -14,8 +15,10 @@ pub const RO_DATA: Section = 1;
 pub const DATA_CONST: Section = 2;
 /// Writable data.
 pub const DATA: Section = 3;
+/// Total number of sections in an [`Object`].
 pub const NUM_SECTIONS: usize = 4;
 
+/// Relocation kind tag stored in [`Reloc`] and [`SymReloc`].
 pub type RelocKind = u8;
 /// arm64 bl/b.
 pub const BRANCH26: RelocKind = 0;
@@ -62,9 +65,13 @@ pub const DATA_IMPORT64: RelocKind = 13;
 /// A relocation at off in section sec against sym.
 #[derive(Clone)]
 pub struct Reloc {
+    /// Section containing the relocated site.
     pub sec: Section,
+    /// Byte offset within `sec`.
     pub off: u32,
+    /// Architecture/format-specific relocation kind.
     pub kind: RelocKind,
+    /// Target symbol name.
     pub sym: String,
 }
 
@@ -72,19 +79,28 @@ pub struct Reloc {
 /// numbered sym (Object.names).
 #[derive(Clone)]
 pub struct SymReloc {
+    /// Section containing the relocated site.
     pub sec: Section,
+    /// Byte offset within `sec`.
     pub off: u32,
+    /// Architecture/format-specific relocation kind.
     pub kind: RelocKind,
+    /// Target symbol ID (index into [`Object::names`]).
     pub sym: u32,
 }
 
 /// A symbol defined in the object.
 #[derive(Clone)]
 pub struct Symbol {
+    /// Symbol name.
     pub name: String,
+    /// Interned symbol ID (index into [`Object::names`]).
     pub id: u32,
+    /// Section in which the symbol is defined.
     pub sec: Section,
+    /// Byte offset within `sec`.
     pub off: u64,
+    /// Whether this symbol is globally visible / an entry root.
     pub global: bool,
 }
 
@@ -92,10 +108,13 @@ pub struct Symbol {
 /// in inlined call inl of its function (FuncRange::inl; -1: none).
 #[derive(Clone)]
 pub struct Line {
+    /// Byte offset in `TEXT`.
     pub off: u64,
     /// Index into Object.files.
     pub file: u32,
+    /// 1-based source line number.
     pub line: u32,
+    /// Index into the enclosing [`FuncRange::inl`] table (`-1` if not inlined).
     pub inl: i64,
 }
 
@@ -103,9 +122,13 @@ pub struct Line {
 /// inlined into it (docs/traceback.md).
 #[derive(Clone)]
 pub struct FuncRange {
+    /// Function display or symbol name.
     pub name: String,
+    /// Start offset in `TEXT`.
     pub off: u64,
+    /// Byte length in `TEXT`.
     pub size: u64,
+    /// Tree of calls inlined into this function.
     pub inl: Vec<InlNode>,
 }
 
@@ -113,9 +136,13 @@ pub struct FuncRange {
 /// it is in (-1: none) and the call's place (a file of Object.files).
 #[derive(Clone)]
 pub struct InlNode {
+    /// Name of the inlined callee.
     pub name: String,
+    /// Parent index in [`FuncRange::inl`] (`-1` for top-level inlined calls).
     pub parent: i64,
+    /// Call-site file index into [`Object::files`].
     pub file: u32,
+    /// Call-site 1-based line number.
     pub line: u32,
 }
 
@@ -123,15 +150,20 @@ pub struct InlNode {
 pub struct Object {
     /// "arm64", "amd64", or "wasm32".
     pub arch: String,
+    /// Raw bytes for each section indexed by [`Section`].
     pub sects: Vec<Vec<u8>>,
     /// log2 of each section's alignment.
     pub align: Vec<u32>,
+    /// Symbols defined within this object.
     pub syms: Vec<Symbol>,
+    /// Relocations referencing symbols by interned ID.
     pub relocs: Vec<SymReloc>,
     /// Every symbol name used, by number (relocations refer to numbers, so
     /// the linker looks nothing up by name).
     pub names: Vec<String>,
+    /// Reverse lookup map from symbol name to interned symbol ID.
     pub ids: HashMap<String, u32>,
+    /// Set of undefined external symbol names imported by this object.
     pub undef: HashMap<String, bool>,
     /// The library of an undefined symbol ("kind:name"; none: the system C library).
     pub libs: HashMap<String, String>,
@@ -139,7 +171,9 @@ pub struct Object {
     pub lines: Vec<Line>,
     /// The files lines are in, in the order of their first line.
     pub files: Vec<String>,
+    /// Reverse lookup map from file path to index in [`Self::files`].
     pub file_ix: HashMap<String, u32>,
+    /// Function code ranges for DWARF debug info and tracebacks.
     pub funcs: Vec<FuncRange>,
     /// amd64: each function with a frame (offset, size, where its prologue
     /// pushes the frame pointer), for Windows' unwind tables.
@@ -192,6 +226,7 @@ impl Object {
         self.define_id(name.to_string(), id, sec, align, global)
     }
 
+    /// Defines a symbol with a pre-interned `id` at the aligned end of `sec`.
     pub fn define_id(
         &mut self,
         name: String,
@@ -221,6 +256,7 @@ impl Object {
         self.define_at_id(name.to_string(), id, sec, off, global);
     }
 
+    /// Defines a symbol with a pre-interned `id` at byte offset `off` in `sec`.
     pub fn define_at_id(&mut self, name: String, id: u32, sec: Section, off: u64, global: bool) {
         self.syms.push(Symbol {
             name,
@@ -306,6 +342,7 @@ impl Object {
         });
     }
 
+    /// Records a relocation referencing a pre-interned symbol ID `sym`.
     pub fn reloc_id(&mut self, sec: Section, off: u32, kind: RelocKind, sym: u32) {
         self.relocs.push(SymReloc {
             sec,

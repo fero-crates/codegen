@@ -334,6 +334,12 @@ impl Function {
 ///
 /// The builder starts positioned at the entry block (`BlockId(0)`), with
 /// parameter values pre-bound (`param(0)`, `param(1)`, ...).
+///
+/// # Panics
+///
+/// Methods accepting [`BlockId`], [`ValueId`], [`VarId`], or [`StackSlot`]
+/// handles require handles created by the same [`FunctionBuilder`] instance;
+/// passing an out-of-bounds handle panics.
 pub struct FunctionBuilder {
     name: String,
     sig: Signature,
@@ -341,6 +347,7 @@ pub struct FunctionBuilder {
     slots: Vec<SlotInfo>,
     blocks: Vec<IrBlock>,
     val_types: Vec<Type>,
+    val_locs: Vec<(usize, usize)>,
     params: Vec<ValueId>,
     cur: BlockId,
     optimize: bool,
@@ -356,6 +363,7 @@ impl FunctionBuilder {
             slots: Vec::new(),
             blocks: Vec::new(),
             val_types: Vec::new(),
+            val_locs: Vec::new(),
             params: Vec::new(),
             cur: BlockId(0),
             optimize: true,
@@ -398,7 +406,16 @@ impl FunctionBuilder {
     }
 
     /// Switches subsequent instruction emission to `block`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `block` was not created by this builder.
     pub fn switch_to_block(&mut self, block: BlockId) {
+        assert!(
+            block.0 < self.blocks.len(),
+            "codegen: invalid BlockId {:?}",
+            block
+        );
         self.cur = block;
     }
 
@@ -412,6 +429,10 @@ impl FunctionBuilder {
     }
 
     /// Returns the [`Type`] of value `v`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `v` was not created by this builder.
     pub fn value_type(&self, v: ValueId) -> Type {
         self.val_types[v.0]
     }
@@ -429,11 +450,20 @@ impl FunctionBuilder {
     }
 
     /// Assigns `val` to mutable variable `var` in the current block.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `var` was not declared on this builder.
     pub fn def_var(&mut self, var: VarId, val: ValueId) {
+        assert!(var.0 < self.vars.len(), "codegen: invalid VarId {:?}", var);
         self.push_inst(Type::Void, InstKind::DefVar(var.0, val));
     }
 
     /// Reads the current SSA value of mutable variable `var`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `var` was not declared on this builder.
     pub fn use_var(&mut self, var: VarId) -> ValueId {
         let ty = self.vars[var.0];
         self.push_inst(ty, InstKind::UseVar(var.0))
@@ -445,15 +475,19 @@ impl FunctionBuilder {
     }
 
     /// Appends an incoming `(predecessor, value)` edge to an explicit phi node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `phi` is not a valid value created by [`Self::phi`].
     pub fn add_phi_incoming(&mut self, phi: ValueId, pred: BlockId, val: ValueId) {
-        for b in self.blocks.iter_mut() {
-            for inst in b.insts.iter_mut() {
-                if inst.id == phi {
-                    if let InstKind::Phi(edges) = &mut inst.kind {
-                        edges.push((pred, val));
-                    }
-                    return;
-                }
+        let (blk_idx, inst_idx) = self.val_locs[phi.0];
+        match &mut self.blocks[blk_idx].insts[inst_idx].kind {
+            InstKind::Phi(edges) => edges.push((pred, val)),
+            _ => {
+                panic!(
+                "codegen: add_phi_incoming called on non-phi value {:?}",
+                phi
+            )
             }
         }
     }
@@ -926,8 +960,53 @@ impl FunctionBuilder {
 
     fn push_inst(&mut self, ty: Type, kind: InstKind) -> ValueId {
         let id = ValueId(self.val_types.len());
+        let blk_idx = self.cur.0;
+        let inst_idx = self.blocks[blk_idx].insts.len();
         self.val_types.push(ty);
-        self.blocks[self.cur.0].insts.push(Inst { id, ty, kind });
+        self.val_locs.push((blk_idx, inst_idx));
+        self.blocks[blk_idx].insts.push(Inst { id, ty, kind });
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Function, Signature, Type};
+
+    #[test]
+    fn add_phi_incoming_o1_lookup() {
+        let mut fb = Function::builder("phi_test", Signature::new(vec![Type::Bool], Type::I64));
+        let entry = fb.entry_block();
+        let then_blk = fb.create_block();
+        let else_blk = fb.create_block();
+        let merge = fb.create_block();
+        fb.br_if(fb.param(0), then_blk, else_blk);
+
+        fb.switch_to_block(then_blk);
+        let a = fb.iconst(Type::I64, 1);
+        fb.jump(merge);
+
+        fb.switch_to_block(else_blk);
+        let b = fb.iconst(Type::I64, 2);
+        fb.jump(merge);
+
+        fb.switch_to_block(merge);
+        let p = fb.phi(Type::I64);
+        fb.add_phi_incoming(p, then_blk, a);
+        fb.add_phi_incoming(p, else_blk, b);
+        fb.ret(p);
+
+        let _ = entry;
+        let func = fb.build();
+        assert_eq!(func.blocks.len(), 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn add_phi_incoming_panics_on_non_phi() {
+        let mut fb = Function::builder("bad_phi", Signature::new(Vec::new(), Type::I64));
+        let entry = fb.entry_block();
+        let c = fb.iconst(Type::I64, 1);
+        fb.add_phi_incoming(c, entry, c);
     }
 }
