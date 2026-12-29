@@ -347,6 +347,30 @@ fn unroll_one(mut f: Mut<Func>) -> bool {
                 }
             }
 
+            // What else the body can use of the header: the loop's condition
+            // (true in every iteration), constants, and copies.
+            for hv in h.values.iter() {
+                let v = *hv;
+                if v.op == OP_CONST || v.id == c.id {
+                    let bits = if v.id == c.id { 1 } else { v.aux_int };
+                    let mut nv = f.new_value(OP_CONST, v.ty, bits);
+                    nv.aux = v.aux.clone();
+                    nv.block = Some(clones[0]);
+                    clones[0].m().values.push(nv);
+                    vmap.insert(v.id, nv);
+                }
+            }
+            for hv in h.values.iter() {
+                let mut src = *hv;
+                if src.op == OP_COPY {
+                    while src.op == OP_COPY {
+                        src = src.args[0];
+                    }
+                    let nv = vmap.get(&src.id).copied().unwrap_or(src);
+                    vmap.insert(hv.id, nv);
+                }
+            }
+
             // Pass 1: create cloned values so inner-loop PHI backedges resolve.
             for k in 0..body_list.len() {
                 let orig = body_list[k];

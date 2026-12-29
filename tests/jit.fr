@@ -828,3 +828,42 @@ fn large_offsets() {
     assert_eq!(r, 1011);
     assert_eq!(out, [22, 1000.0f64.to_bits() as i64]);
 }
+
+// An unrolled loop whose body uses the loop's condition as a value.
+#[test]
+fn unrolled_loop_uses_its_condition() {
+    let mut fb = Function::builder("f", Signature::new(vec![Type::I64], Type::I64));
+    let i = fb.declare_var(Type::I64);
+    let s = fb.declare_var(Type::I64);
+    let zero = fb.iconst(Type::I64, 0);
+    fb.def_var(i, zero);
+    fb.def_var(s, fb.param(0));
+    let hdr = fb.create_block();
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    fb.jump(hdr);
+
+    fb.switch_to_block(hdr);
+    let iv = fb.use_var(i);
+    let four = fb.iconst(Type::I64, 4);
+    let more = fb.icmp_slt(iv, four);
+    fb.br_if(more, body, exit);
+
+    fb.switch_to_block(body);
+    let sv = fb.use_var(s);
+    let three = fb.iconst(Type::I64, 3);
+    let m = fb.mul(sv, three);
+    let c = fb.zext(more, Type::I64);
+    let n = fb.add(m, c);
+    fb.def_var(s, n);
+    let one = fb.iconst(Type::I64, 1);
+    let i2 = fb.add(iv, one);
+    fb.def_var(i, i2);
+    fb.jump(hdr);
+
+    fb.switch_to_block(exit);
+    let r = fb.use_var(s);
+    fb.ret(r);
+    // ((((5 * 3 + 1) * 3 + 1) * 3 + 1) * 3 + 1)
+    assert_eq!(run_i64(fb.build(), "f", 5), 445);
+}
