@@ -770,6 +770,10 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
                     e.rm(a, 0, &ops[0])?;
                     put_imm(&mut e, *v, size)?;
                 }
+                Opnd::Mem(_) => {
+                    e.op(if size == 1 { 0x84 } else { 0x85 });
+                    e.rm(a, rnum(&ops[0])?, &ops[1])?;
+                }
                 _ => {
                     e.op(if size == 1 { 0x84 } else { 0x85 });
                     e.rm(a, rnum(&ops[1])?, &ops[0])?;
@@ -1029,7 +1033,9 @@ fn vector_operands(op: &str, ops: &[Opnd]) -> Result<(), String> {
             _ => {}
         }
     }
-    if xmms == 0 {
+    // (`cvttsd2si r64, qword ptr [m]` has none.)
+    let to_gp = op.starts_with("cvtt") && matches!(ops.last(), Some(Opnd::Mem(_)));
+    if xmms == 0 && !to_gp {
         return Err("expected an xmm register".to_string());
     }
     Ok(())

@@ -495,6 +495,37 @@ mod tests {
         assert!(asm::assemble("arm64", src.as_str()).is_err());
     }
 
+    // The operand forms without an xmm register, and `test` with the memory
+    // operand last: the bytes of clang.
+    #[test]
+    fn amd64_memory_sources() {
+        let cases: [(&str, &[u8]); 5] = [
+            (
+                "cvttsd2si rax, qword ptr [rcx + 8]",
+                &[0xf2, 0x48, 0x0f, 0x2c, 0x41, 0x08],
+            ),
+            (
+                "cvttsd2si ecx, qword ptr [r9]",
+                &[0xf2, 0x41, 0x0f, 0x2c, 0x09],
+            ),
+            (
+                "cvttss2si edx, dword ptr [rsp]",
+                &[0xf3, 0x0f, 0x2c, 0x14, 0x24],
+            ),
+            ("test rax, qword ptr [rcx]", &[0x48, 0x85, 0x01]),
+            ("test r9b, byte ptr [rdx + 1]", &[0x44, 0x84, 0x4a, 0x01]),
+        ];
+        for (line, bytes) in cases.iter() {
+            let src = format!("f:\n    {}\n", *line);
+            match asm::assemble("amd64", src.as_str()) {
+                Ok(f) => assert_eq!(f[0].code.as_slice(), *bytes, "{}", *line),
+                Err(e) => panic!("{}: {}", *line, e[0].msg),
+            }
+        }
+        assert!(asm::assemble("amd64", "f:\n    cvttsd2si rax, dword ptr [rcx]\n").is_err());
+        assert!(asm::assemble("amd64", "f:\n    cvttsd2si rax, rcx\n").is_err());
+    }
+
     #[test]
     fn reject_unknown_arch_and_display_error() {
         let Err(errs) = asm::assemble("riscv64", "f:\n    ret\n") else {
