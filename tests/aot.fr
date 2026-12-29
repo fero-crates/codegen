@@ -182,6 +182,33 @@ fn sections_aligned_past_a_page() {
     }
 }
 
+// Windows refuses an executable with an empty section, or with relocations
+// where no section is.
+#[test]
+fn pe_without_data_has_no_empty_sections() {
+    let mut m = Function::builder("main", Signature::new(Vec::new(), Type::I32));
+    let rc = m.iconst(Type::I32, 42);
+    m.ret(rc);
+    let mut aot = AotModule::new(Target::windows_x64());
+    aot.define_function(m.build());
+    let pe = aot.link_executable("t").unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(pe[at..at + 4].try_into().unwrap()) as usize;
+    let nt = u32_at(0x3c);
+    let count = u32_at(nt + 4) >> 16;
+    assert!(count > 0);
+    let mut next = u32_at(nt + 24 + 32);
+    for i in 0..count {
+        let at = nt + 24 + 240 + 40 * i;
+        let (size, rva) = (u32_at(at + 8), u32_at(at + 12));
+        assert!(size > 0);
+        assert_eq!(rva, next);
+        next = (rva + size).next_multiple_of(0x1000);
+    }
+    assert_eq!(u32_at(nt + 24 + 56), next);
+    // (The directory of base relocations.)
+    assert_eq!((u32_at(nt + 24 + 152), u32_at(nt + 24 + 156)), (0, 0));
+}
+
 #[test]
 async fn custom_entry_and_multi_object_merge() {
     let target = Target::host();

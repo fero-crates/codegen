@@ -663,6 +663,18 @@ impl<'a> Pe<'a> {
             set32(reloc, start + 4, size);
         }
         self.image_size = align_up(reloc_rva + reloc.len() as u64, self.sect_align);
+        // Windows does not load a file with an empty section. (One takes no
+        // addresses, so the others stay where they are.)
+        self.secs.retain(|s| s.data.len() as u64 + s.zero > 0);
+    }
+
+    // The number of a section in the file (1-based; -1, an absolute
+    // symbol, for an empty one, which is left out).
+    fn sect_no(&self, name: &str) -> u16 {
+        self.secs
+            .iter()
+            .position(|s| s.name == name)
+            .map_or(0xffff, |i| i as u16 + 1)
     }
 
     // The sections' file offsets; the COFF symbol table after them.
@@ -691,18 +703,24 @@ impl<'a> Pe<'a> {
                 strtab.push(0);
             }
         }
+        let nums = [
+            self.sect_no(".text"),
+            self.sect_no(".rdata"),
+            self.sect_no(".data"),
+        ];
+        let strtab = &mut self.strtab;
         if !self.o.lines.is_empty() {
             let symtab = &mut self.symtab;
             for sy in self.o.syms.iter() {
                 // The PE section (1-based) and the offset in it.
                 let (sn, v) = if sy.sec == obj::TEXT {
-                    (1, sy.off)
+                    (nums[0], sy.off)
                 } else if sy.sec == obj::RO_DATA {
-                    (2, sy.off)
+                    (nums[1], sy.off)
                 } else if sy.sec == obj::DATA_CONST {
-                    (3, sy.off)
+                    (nums[2], sy.off)
                 } else {
-                    (3, self.data_off + sy.off)
+                    (nums[2], self.data_off + sy.off)
                 };
                 let nm = sy.name.as_bytes();
                 if nm.len() <= 8 {
@@ -795,7 +813,7 @@ impl<'a> Pe<'a> {
                 } else if d == 3 && !self.runtime_fns.is_empty() {
                     put32(b, self.pdata.rva as u32);
                     put32(b, self.pdata.data.len() as u32);
-                } else if d == 5 {
+                } else if d == 5 && !self.reloc.data.is_empty() {
                     put32(b, self.reloc.rva as u32);
                     put32(b, self.reloc.data.len() as u32);
                 } else if d == 12 {
