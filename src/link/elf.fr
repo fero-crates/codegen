@@ -208,7 +208,7 @@ fn new_elf<'a>(o: &'a Object, bionic: bool) -> Result<Elf<'a>, String> {
         o,
         x64,
         bionic,
-        page: if x64 { 0x1000 } else { 0x10000 },
+        page: l::segment_align(o, if x64 { 0x1000 } else { 0x10000 }),
         stub_size,
         interp,
         needed,

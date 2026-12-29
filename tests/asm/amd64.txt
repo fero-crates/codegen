@@ -245,3 +245,15 @@ cvtps2pd xmm0, xmm1
 cvtpd2ps xmm0, xmm1
 minss xmm0, xmm1
 maxsd xmm0, xmm1
+add bpl, byte ptr [rax]
+sub byte ptr [rcx], sil
+test al, dil
+test spl, bl
+xchg dl, sil
+cmp dil, byte ptr [r8 + r9*2]
+imul r10w, bx, 1000
+imul cx, word ptr [rdi], 5
+mov cl, 255
+add word ptr [rsi], 32768
+mov dword ptr [rsi], 4294967295
+movzx ecx, sil

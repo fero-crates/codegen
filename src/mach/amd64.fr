@@ -725,6 +725,29 @@ impl Amd64 {
             self.a.imm81(e::SUB, RSP, n);
         }
     }
+    /// Lowers rsp by n bytes. From lm::STACK_PROBE bytes on, every page is
+    /// read on the way down (with tmp as the counter), so that an overflow
+    /// faults in the guard page below the stack instead of passing over it,
+    /// and so that Windows commits the pages (as __chkstk): it grows a
+    /// stack a page at a time, through the guard page below what is
+    /// committed.
+    fn sub_rsp_probed(&mut self, n: i64, tmp: R) {
+        let pages = n / 4096;
+        if pages > 0 {
+            self.a.mov_imm(tmp, pages);
+            let l = self.a.new_label();
+            self.a.bind(l);
+            self.sub_rsp(4096);
+            self.a.op_rm(true, e::TEST, tmp, RSP, 0, false); // test [rsp], tmp
+            self.a.imm81(e::SUB, tmp, 1);
+            self.a.jcc(CNE, l);
+        }
+        let rest = n % 4096;
+        self.sub_rsp(rest);
+        if n >= lm::STACK_PROBE && rest > 0 {
+            self.a.op_rm(true, e::TEST, tmp, RSP, 0, false);
+        }
+    }
     fn add_rsp(&mut self, n: i64) {
         if n > 0 {
             self.a.imm81(e::ADD, RSP, n);
@@ -815,32 +838,14 @@ impl Machine for Amd64 {
         self.a.bind(l);
     }
 
-    // Windows commits a thread's stack a page at a time, through the guard
-    // page below what is committed: a frame of a page or more touches each
-    // page on the way down (as __chkstk), or the first store beyond the
-    // guard page faults (the statics' initializers run on the OS stack: a
-    // [u32; 2048] built there crashed every program using std::hash::crc32).
-    // I2 is free here (the stack check before the prologue uses it).
+    // (I2 is free here: no parameter is passed in it.)
     fn prologue(&mut self, frame: i64) {
         if self.frame < 0 {
             self.frame = self.a.code.len() as i64;
         }
         self.a.push(RBP);
         self.a.mov_rr(RBP, RSP);
-        if self.win64 && frame >= 4096 {
-            let n = r(lm::I2);
-            self.a.mov_imm(n, frame / 4096);
-            let l = self.a.new_label();
-            self.a.bind(l);
-            self.sub_rsp(4096);
-            self.a.op_rm(true, e::TEST, n, RSP, 0, false); // test [rsp], n
-            self.a.imm81(e::SUB, n, 1);
-            self.a.jcc(CNE, l);
-            self.sub_rsp(frame % 4096);
-            self.frame_size = frame;
-            return;
-        }
-        self.sub_rsp(frame);
+        self.sub_rsp_probed(frame, r(lm::I2));
         self.frame_size = frame;
     }
 
@@ -855,7 +860,7 @@ impl Machine for Amd64 {
     fn prologue_saved(&mut self, frame: i64, saved: &[(lm::Reg, i64)]) {
         let n = saved.len();
         let saved_bytes = 8 * (n as i64);
-        let mut at_top = n > 0 && frame >= saved_bytes && !(self.win64 && frame >= 4096);
+        let mut at_top = n > 0 && frame >= saved_bytes && frame < lm::STACK_PROBE;
         let mut i = 0;
         while at_top && i < n {
             if saved[i].1 != -8 * (i as i64 + 1) {
@@ -1621,8 +1626,12 @@ impl Machine for Amd64 {
                 }
             } else {
                 match arg.kind {
-                    lm::CA_STRUCT => {
-                        let w = if arg.size > 8 { 2i64 } else { 1i64 };
+                    lm::CA_STRUCT | lm::CA_I128 | lm::CA_PADDED => {
+                        let w = if arg.size > 8 && arg.kind != lm::CA_PADDED {
+                            2i64
+                        } else {
+                            1i64
+                        };
                         let ni = if !arg.eb0_sse { 1 } else { 0 }
                             + if w == 2 && !arg.eb1_sse { 1 } else { 0 };
                         let nf = if arg.eb0_sse { 1 } else { 0 }
@@ -1653,9 +1662,10 @@ impl Machine for Amd64 {
                             r0_of.push(p0);
                             r1_of.push(p1);
                         } else {
-                            stack_off = (stack_off + 7) / 8 * 8;
+                            let al = if arg.align > 8 { arg.align } else { 8 };
+                            stack_off = (stack_off + al - 1) / al * al;
                             stack.push((i, stack_off));
-                            stack_off += 8 * w;
+                            stack_off += (arg.size + 7) / 8 * 8;
                             r0_of.push(-1);
                             r1_of.push(-1);
                         }
@@ -1702,16 +1712,20 @@ impl Machine for Amd64 {
         };
 
         // Phase 1: allocate C outgoing area and copy stack-bound arguments.
-        self.sub_rsp(reserve);
+        self.sub_rsp_probed(reserve, RAX);
         for &(i, dst_off) in stack.iter() {
             let arg = &args[i];
             let src_off = reserve + arg.off;
             match arg.kind {
+                lm::CA_I128 if win => {
+                    a.lea(RAX, RSP, src_off);
+                    a.store(8, RAX, RSP, shadow + dst_off);
+                }
                 lm::CA_INDIRECT => {
                     a.lea(RAX, RSP, src_off);
                     a.store(8, RAX, RSP, shadow + dst_off);
                 }
-                lm::CA_STRUCT | lm::CA_STACK => {
+                lm::CA_STRUCT | lm::CA_I128 | lm::CA_PADDED | lm::CA_STACK => {
                     self.copy_cc(RSP, shadow + dst_off, RSP, src_off, arg.size);
                 }
                 _ => {
@@ -1737,10 +1751,13 @@ impl Machine for Amd64 {
             let arg = &args[i];
             let src_off = reserve + arg.off;
             match arg.kind {
+                lm::CA_I128 if win => {
+                    a.lea(c_arg(true, p0 as usize), RSP, src_off);
+                }
                 lm::CA_INDIRECT => {
                     a.lea(c_arg(true, p0 as usize), RSP, src_off);
                 }
-                lm::CA_STRUCT => {
+                lm::CA_STRUCT | lm::CA_I128 | lm::CA_PADDED => {
                     if arg.eb0_sse {
                         a.sse_mem(0xF2, 0x10, p0 as R, RSP, src_off);
                     } else {
@@ -1784,7 +1801,10 @@ impl Machine for Amd64 {
         match cret.kind {
             lm::CR_FLOAT => a.movq_from_x(RAX, 0, cret.f64),
             lm::CR_STRUCT => {
-                if win {
+                if win && cret.size == 16 {
+                    // (A 128-bit integer comes back in xmm0.)
+                    a.sse_mem(0xF3, 0x7F, 0, R13, 0);
+                } else if win {
                     a.store(cret.size, RAX, R13, 0);
                 } else {
                     if cret.eb0_sse {
@@ -1857,7 +1877,7 @@ impl Machine for Amd64 {
             (cb.cret.size + 7) / 8 * 8
         };
         let total = (res + ret_slot + 16 + 15) / 16 * 16;
-        self.sub_rsp(total);
+        self.sub_rsp_probed(total, RAX);
         self.c_callback_rest(cb, res);
     }
 
@@ -2376,7 +2396,7 @@ impl Amd64 {
             let arg = &cb.args[i];
             if win {
                 match arg.kind {
-                    lm::CA_INDIRECT => {
+                    lm::CA_INDIRECT | lm::CA_I128 => {
                         let ptr_off = if wslot < 4 {
                             let o = 224 + 8 * wslot;
                             wslot += 1;
@@ -2405,8 +2425,12 @@ impl Amd64 {
                 }
             } else {
                 match arg.kind {
-                    lm::CA_STRUCT => {
-                        let w = if arg.size > 8 { 2i64 } else { 1i64 };
+                    lm::CA_STRUCT | lm::CA_I128 | lm::CA_PADDED => {
+                        let w = if arg.size > 8 && arg.kind != lm::CA_PADDED {
+                            2i64
+                        } else {
+                            1i64
+                        };
                         let ni = if !arg.eb0_sse { 1 } else { 0 }
                             + if w == 2 && !arg.eb1_sse { 1 } else { 0 };
                         let nf = if arg.eb0_sse { 1 } else { 0 }
@@ -2437,9 +2461,10 @@ impl Amd64 {
                                 a.store(8, RAX, RSP, arg.off + 8);
                             }
                         } else {
-                            so = (so + 7) / 8 * 8;
+                            let al = if arg.align > 8 { arg.align } else { 8 };
+                            so = (so + al - 1) / al * al;
                             self.copy_cc(RSP, arg.off, RBX, stack_base + so, arg.size);
-                            so += 8 * w;
+                            so += (arg.size + 7) / 8 * 8;
                         }
                     }
                     lm::CA_STACK => {
@@ -2477,10 +2502,16 @@ impl Amd64 {
         a.mov_imm(RDI, 0);
         a.call(&cb.sym);
         match cb.cret.kind {
-            lm::CR_INT => a.load(8, RAX, RSP, res),
+            lm::CR_INT => a.load(cb.cret.size, RAX, RSP, res),
+            lm::CR_SINT => {
+                a.load(cb.cret.size, RAX, RSP, res);
+                self.sign_ext(lm::V1, lm::V1, cb.cret.size);
+            }
             lm::CR_FLOAT => a.sse_mem(0xF2, 0x10, 0, RSP, res),
             lm::CR_STRUCT => {
-                if win {
+                if win && cb.cret.size == 16 {
+                    a.sse_mem(0xF3, 0x6F, 0, RSP, res);
+                } else if win {
                     a.load(cb.cret.size, RAX, RSP, res);
                 } else {
                     if cb.cret.eb0_sse {

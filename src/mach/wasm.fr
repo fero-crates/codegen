@@ -32,6 +32,9 @@ use crate::{
 /// resumes it (fero's stack, in memory, grows by copying instead).
 const MAX_DEPTH: i64 = 400;
 
+/// A block's number is the low 16 bits of a PC.
+const MAX_BLOCKS: usize = 1 << 16;
+
 // Locals: 0 the resume parameter, 1 the block number, then the machine's
 // registers (2 + reg), then scratch ones.
 const L_RESUME: u32 = 0;
@@ -642,6 +645,9 @@ impl Machine for Wasm {
             return failed(self.err.clone());
         }
         let k = self.blks.len();
+        if k > MAX_BLOCKS {
+            return failed("wasm: a function has more than 65536 blocks".to_string());
+        }
         // The jumps: (block, target block).
         let mut jumps: Vec<(usize, usize)> = Vec::new();
         let mut i = 0;
@@ -1618,7 +1624,7 @@ impl Machine for Wasm {
         }
         let float_ret = cret.kind == lm::CR_FLOAT;
         let f64 = cret.f64;
-        let ret = if cret.kind == lm::CR_INT {
+        let ret = if cret.kind == lm::CR_INT || cret.kind == lm::CR_SINT {
             cret.size
         } else {
             0

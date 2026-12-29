@@ -134,6 +134,54 @@ fn cross_compile_elf_and_pe() {
     assert_eq!(u16::from_le_bytes([pe_gui[gui_sub_off], pe_gui[gui_sub_off + 1]]), 2);
 }
 
+// The u32 at `at`.
+fn u32_at(b: &[u8], at: usize) -> usize {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
+}
+
+// A static aligned more than a page keeps its alignment when loaded.
+#[test]
+fn sections_aligned_past_a_page() {
+    for align in [12, 16] {
+        let (elf, pe) = codegen::arena::scope(|| {
+            let mut m = Function::builder("main", Signature::new(Vec::new(), Type::I32));
+            let v = m.iconst(Type::I32, 0);
+            m.ret(v);
+            let main = m.build();
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            for target in [Target::linux_x64(), Target::windows_x64()] {
+                let windows = target.is_windows();
+                let mut module = AotModule::new(target);
+                module.define_function(main.clone());
+                let mut o = module.emit_object().unwrap();
+                o.define("small", codegen::obj::DATA, 1, false);
+                o.sects[codegen::obj::DATA].push(1);
+                o.define("big", codegen::obj::DATA, 1 << align, false);
+                o.sects[codegen::obj::DATA].push(2);
+                o.align[codegen::obj::DATA] = align;
+                out.push(if windows {
+                    codegen::link::pe::link(o.r()).unwrap()
+                } else {
+                    codegen::link::elf::link(o.r()).unwrap()
+                });
+            }
+            let pe = out.pop().unwrap();
+            (out.pop().unwrap(), pe)
+        });
+        // p_align and p_vaddr of the writable PT_LOAD (the fourth header).
+        let ph = 64 + 56 * 3;
+        assert_eq!((u32_at(&elf, ph), u32_at(&elf, ph + 4)), (1, 6));
+        assert_eq!(u32_at(&elf, ph + 48), 1 << align);
+        assert_eq!(u32_at(&elf, ph + 16) % (1 << align), 0);
+        // SectionAlignment and .data's address (the third section).
+        let nt = u32_at(&pe, 0x3c);
+        assert_eq!(u32_at(&pe, nt + 24 + 32), 1 << align);
+        let data = nt + 24 + 240 + 40 * 2;
+        assert_eq!(&pe[data..data + 5], b".data");
+        assert_eq!(u32_at(&pe, data + 12) % (1 << align), 0);
+    }
+}
+
 #[test]
 async fn custom_entry_and_multi_object_merge() {
     let target = Target::host();

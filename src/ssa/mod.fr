@@ -106,7 +106,7 @@ pub const OP_SHR: Op = 22;
 pub const OP_NEG: Op = 23;
 /// Bitwise not (bools: logical).
 pub const OP_NOT: Op = 24;
-// Comparisons (bool results); aux_int 1: signed. args[0] op args[1].
+// Comparisons (bool results); aux_int bit 1: signed. args[0] op args[1].
 pub const OP_EQ: Op = 25;
 pub const OP_NE: Op = 26;
 pub const OP_LT: Op = 27;

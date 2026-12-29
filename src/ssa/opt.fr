@@ -1451,7 +1451,10 @@ pub fn licm(f: Mut<Func>) {
         for v in b.values.iter() {
             if v.op == OP_LOCALADDR && v.aux_int > max_local {
                 max_local = v.aux_int;
-            } else if v.op == OP_CALL && v.aux_int > 0 && v.aux_int - 1 > max_local {
+            } else if (v.op == OP_CALL || v.op == OP_CCALL)
+                && v.aux_int > 0
+                && v.aux_int - 1 > max_local
+            {
                 max_local = v.aux_int - 1;
             } else if v.op == OP_FRAMEADDR || v.op == OP_STACKPTR {
                 has_frame_ptr = true;
@@ -1574,9 +1577,9 @@ pub fn licm(f: Mut<Func>) {
                     if v.op == OP_COPY || v.op == OP_OFFPTR {
                         continue;
                     }
-                    // RVO call writes its return value directly into local
-                    // (aux_int - 1) via RET.
-                    if v.op == OP_CALL && v.aux_int > 0 && in_l {
+                    // RVO call (a C function's too) writes its return value
+                    // directly into local (aux_int - 1) via RET.
+                    if (v.op == OP_CALL || v.op == OP_CCALL) && v.aux_int > 0 && in_l {
                         bad_local[(v.aux_int - 1) as usize] = true;
                     }
                     for i in 0..v.args.len() {

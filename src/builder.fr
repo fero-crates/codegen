@@ -494,7 +494,8 @@ impl FunctionBuilder {
 
     // --- Stack Slots ---------------------------------------------------------
 
-    /// Allocates a stack slot of `size` bytes aligned to `align` bytes.
+    /// Allocates a stack slot of `size` bytes aligned to `align` bytes. (a power
+    /// of two, 16 at most: compiling the function fails otherwise).
     pub fn create_stack_slot(&mut self, size: i64, align: i64) -> StackSlot {
         let id = StackSlot(self.slots.len());
         let a = if align < 1 { 1 } else { align };
@@ -757,22 +758,22 @@ impl FunctionBuilder {
 
     /// Signed integer less-than (`a < b`).
     pub fn icmp_slt(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, a, b, 1))
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, a, b, 2))
     }
 
     /// Signed integer less-than-or-equal (`a <= b`).
     pub fn icmp_sle(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, a, b, 1))
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, a, b, 2))
     }
 
     /// Signed integer greater-than (`a > b`).
     pub fn icmp_sgt(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, b, a, 1))
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LT, b, a, 2))
     }
 
     /// Signed integer greater-than-or-equal (`a >= b`).
     pub fn icmp_sge(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, b, a, 1))
+        self.push_inst(Type::Bool, InstKind::Binary(crate::ssa::OP_LE, b, a, 2))
     }
 
     /// Unsigned integer less-than (`a < b`).

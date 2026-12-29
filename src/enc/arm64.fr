@@ -792,7 +792,37 @@ pub fn patch_page21(w: u32, pages: i64) -> Option<u32> {
 pub fn patch_pageoff12(w: u32, lo12: u32) -> u32 {
     let mut off = lo12 & 0xfff;
     if w & 0x3B000000 == 0x39000000 {
-        off = off >> (w >> 30);
+        // (A q register's has the size 0 and the high bit of opc.)
+        let q = w >> 30 == 0 && w & 0x04800000 == 0x04800000;
+        off = off >> (if q { 4 } else { w >> 30 });
     }
     w | off << 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_offsets_scale_by_the_access() {
+        let lo = 0xab0u32;
+        assert_eq!(
+            patch_pageoff12(add_sub_imm(true, false, false, false, 0, 1, 2), lo),
+            add_sub_imm(true, false, false, false, lo, 1, 2)
+        );
+        for size in 0u32..5 {
+            for simd in [false, true].iter() {
+                if size == 4 && !*simd {
+                    continue;
+                }
+                for load in [false, true].iter() {
+                    let (sz, opc) = ldst_fields(size, *simd, *load);
+                    assert_eq!(
+                        patch_pageoff12(ldst_uimm(sz, *simd, opc, 0, 1, 2), lo),
+                        ldst_uimm(sz, *simd, opc, lo >> size, 1, 2)
+                    );
+                }
+            }
+        }
+    }
 }

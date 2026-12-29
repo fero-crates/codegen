@@ -37,6 +37,9 @@ use crate::{
     obj,
 };
 
+/// The least page size of the supported hosts.
+const MIN_PAGE: usize = 4096;
+
 fn align_up(x: usize, a: usize) -> usize {
     if a <= 1 {
         return x;
@@ -265,13 +268,21 @@ impl JitModule {
                 }
             }
 
-            // Compute RX buffer layout: TEXT | veneers | RO_DATA | DATA_CONST.
+            // Compute RX buffer layout: TEXT | veneers | RO_DATA | DATA_CONST,
+            // each section as aligned as its contents (the buffers start on a
+            // page).
+            let sect_align = |s: obj::Section| (1usize << o.align[s]).max(16);
+            for s in [obj::RO_DATA, obj::DATA_CONST, obj::DATA].iter() {
+                if sect_align(*s) > MIN_PAGE {
+                    return Err(format!("jit: data aligned to more than {} bytes", MIN_PAGE));
+                }
+            }
             let text_len = o.sects[obj::TEXT].len();
             let veneers_off = align_up(text_len, 16);
             let veneers_len = veneer_targets.len() * 16;
-            let ro_off = align_up(veneers_off + veneers_len, 16);
+            let ro_off = align_up(veneers_off + veneers_len, sect_align(obj::RO_DATA));
             let ro_len = o.sects[obj::RO_DATA].len();
-            let dconst_off = align_up(ro_off + ro_len, 16);
+            let dconst_off = align_up(ro_off + ro_len, sect_align(obj::DATA_CONST));
             let dconst_len = o.sects[obj::DATA_CONST].len();
             let rx_total = dconst_off + dconst_len;
 

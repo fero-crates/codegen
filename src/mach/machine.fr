@@ -504,6 +504,12 @@ pub const CA_STRUCT: u8 = 2;
 pub const CA_INDIRECT: u8 = 3;
 /// Composite passed directly by value on the stack (SysV >16B or unaligned).
 pub const CA_STACK: u8 = 4;
+/// A 128-bit integer (two words): arm64 two x registers, on Linux an even pair; SysV as two
+/// integer eightbytes; Win64 by hidden pointer.
+pub const CA_I128: u8 = 5;
+/// SysV: a composite of 16 bytes whose second eightbyte is only padding: one
+/// register, but all of it on the stack.
+pub const CA_PADDED: u8 = 6;
 
 /// How a C return value is returned at the ABI level.
 pub const CR_NONE: u8 = 0;
@@ -512,6 +518,14 @@ pub const CR_FLOAT: u8 = 2;
 pub const CR_HFA: u8 = 3;
 pub const CR_STRUCT: u8 = 4;
 pub const CR_INDIRECT: u8 = 5;
+/// A signed integer narrower than 8 bytes (CR_INT, but a callback returns it
+/// sign-extended).
+pub const CR_SINT: u8 = 6;
+
+/// The frame size from which a prologue reads the pages it allocates (and
+/// any other lowering of sp by that much): below it, the pushes of two
+/// nested frames are less than a page apart.
+pub const STACK_PROBE: i64 = 2048;
 
 #[derive(Clone)]
 pub struct CRet {
@@ -543,6 +557,15 @@ pub fn c_ret_int(size: i64) -> CRet {
         eb0_sse: false,
         eb1_sse: false,
     }
+}
+
+/// A signed integer of size bytes.
+pub fn c_ret_sint(size: i64) -> CRet {
+    let mut c = c_ret_int(size);
+    if size > 0 && size < 8 {
+        c.kind = CR_SINT;
+    }
+    c
 }
 
 pub fn c_ret_float(f64: bool) -> CRet {
@@ -976,6 +999,22 @@ mod tests {
             let code2 = m2.finish();
             assert!(code2.err.is_empty());
             assert!(!code2.code.is_empty());
+        });
+    }
+
+    #[test]
+    fn wasm_functions_have_at_most_65536_blocks() {
+        arena::scope(|| {
+            for (blocks, ok) in [(65536, true), (65537, false)] {
+                let mut m = into_machine(mach::wasm::new_machine());
+                m.begin();
+                for _ in 1..blocks {
+                    m.trap();
+                    m.entry_point();
+                }
+                m.trap();
+                assert_eq!(m.finish().err.is_empty(), ok, "{blocks} blocks");
+            }
         });
     }
 }

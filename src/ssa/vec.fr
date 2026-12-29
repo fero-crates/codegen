@@ -717,6 +717,10 @@ fn emit_scalar_fast_loop(
     let mut vmap: Vec<Option<Mut<Value>>> = Vec::new();
     vmap.resize(f.values.len(), None);
     vmap[info.iv.id as usize] = Some(f_iv);
+    if let Some(c) = info.h.control {
+        // The loop's condition, used as a value in the body.
+        vmap[c.id as usize] = Some(cond);
+    }
     if let (Some(mp), Some(fm)) = (info.mem_phi, f_mem) {
         vmap[mp.id as usize] = Some(fm);
     }
@@ -735,7 +739,8 @@ fn emit_scalar_fast_loop(
     for bb in info.body.iter() {
         for vv in bb.values.iter() {
             let v = *vv;
-            if contains_u32(&info.guard_cmps, v.id) {
+            // (A check the body also uses as a value is computed.)
+            if contains_u32(&info.guard_cmps, v.id) && v.uses == 1 {
                 continue;
             }
             // Strength-reduce `IndexPtr(ptr, base + iv)` -> `IndexPtr(row_ptr,

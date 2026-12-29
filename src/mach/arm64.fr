@@ -9,7 +9,7 @@ use crate::{
     obj::{self, Reloc},
 };
 
-/// A general purpose or floating point register number. 31 is SP or XZR
+/// A general purpose or floating point register number. 31 is SP or ZR
 /// depending on the instruction.
 pub type R = u32;
 const X0: R = 0;
@@ -200,10 +200,6 @@ impl Asm {
     /// add rd, rn, rm (uxtx), usable with SP as rd/rn.
     fn add_ext(&mut self, rd: R, rn: R, rm: R) {
         self.emit(e::add_sub_ext(true, false, false, rm, e::UXTX, 0, rn, rd));
-    }
-    /// sub rd, rn, rm (uxtx), usable with SP as rd/rn.
-    fn sub_ext(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(e::add_sub_ext(true, true, false, rm, e::UXTX, 0, rn, rd));
     }
     fn mul(&mut self, rd: R, rn: R, rm: R) {
         self.emit(e::data3(true, e::MADD, rm, ZR, rn, rd));
@@ -414,6 +410,7 @@ impl Asm {
     }
 
     // stp/ldp of x registers (fp: d registers) at rn + off.
+    #[allow(too_many_arguments)]
     fn pair(&mut self, fp: bool, mode: u32, load: bool, rt: R, rt2: R, rn: R, off: i64) {
         let opc = if fp { 1 } else { 2 };
         self.emit(e::ldst_pair(opc, fp, mode, load, off / 8, rt2, rn, rt));
@@ -800,12 +797,7 @@ impl Machine for Arm64 {
         } else {
             a.stp_pre(XFP, LR, XSP, -16);
             a.mov_sp(XFP, XSP);
-            if frame < 4096 {
-                a.sub_imm(XSP, XSP, frame);
-            } else {
-                a.mov_imm(X16, frame);
-                a.sub_ext(XSP, XSP, X16);
-            }
+            self.sub_sp_n(frame);
         }
         self.frame = frame;
     }
@@ -1420,8 +1412,12 @@ impl Machine for Arm64 {
                         reg_of.push(-1);
                     }
                 }
-                lm::CA_STRUCT => {
+                lm::CA_STRUCT | lm::CA_I128 => {
                     let w = ((arg.size + 7) / 8) as u32;
+                    if arg.kind == lm::CA_I128 && !self.apple {
+                        // An even-numbered register pair.
+                        ints = (ints + 1) / 2 * 2;
+                    }
                     if !apple_var && ints + w <= 8 {
                         reg_of.push(ints as i32);
                         ints += w;
@@ -1505,7 +1501,7 @@ impl Machine for Arm64 {
                     a.addr_of(X16, XSP, src_off);
                     a.str(8, X16, XSP, dst_off);
                 }
-                lm::CA_HFA | lm::CA_STRUCT => {
+                lm::CA_HFA | lm::CA_STRUCT | lm::CA_I128 => {
                     self.copy_cc(XSP, dst_off, XSP, src_off, arg.size);
                 }
                 _ => {
@@ -1531,7 +1527,7 @@ impl Machine for Arm64 {
                         a.ldst_v(esz, r0 + k as R, XSP, src_off + esz * k, false, true);
                     }
                 }
-                lm::CA_STRUCT => {
+                lm::CA_STRUCT | lm::CA_I128 => {
                     let w = (arg.size + 7) / 8;
                     for k in 0..w {
                         a.ldr(8, r0 + k as R, XSP, src_off + 8 * k);
@@ -1560,7 +1556,7 @@ impl Machine for Arm64 {
 
         // Phase 4: collect return value and release outgoing area.
         match cret.kind {
-            lm::CR_INT => a.mov(X12, X0),
+            lm::CR_INT | lm::CR_SINT => a.mov(X12, X0),
             lm::CR_FLOAT => a.fmov_from_f(X12, 0, cret.f64),
             lm::CR_HFA => {
                 a.ldr(8, X16, XSP, ret_save_off);
@@ -1886,15 +1882,30 @@ impl RtRoutines for Arm64 {
 }
 
 impl Arm64 {
+    /// Lowers sp by n bytes. From lm::STACK_PROBE bytes on, every page is
+    /// read on the way down, so that an overflow faults in the guard page
+    /// below the stack instead of passing over it.
     fn sub_sp_n(&mut self, n: i64) {
         if n <= 0 {
             return;
         }
-        if n < 4096 || (n < (1 << 24) && n & 0xfff == 0) {
-            self.a.sub_imm(XSP, XSP, n);
-        } else {
-            self.a.mov_imm(X16, n);
-            self.a.sub_ext(XSP, XSP, X16);
+        let mut a = self.a;
+        let pages = n / 4096;
+        if pages > 0 {
+            a.mov_imm(X16, pages);
+            let lp = a.new_label();
+            a.bind(lp);
+            a.sub_imm(XSP, XSP, 4096);
+            a.ldr(8, ZR, XSP, 0);
+            a.subs_imm(X16, X16, 1);
+            a.bcond(e::NE, lp);
+        }
+        let rest = n % 4096;
+        if rest > 0 {
+            a.sub_imm(XSP, XSP, rest);
+            if n >= lm::STACK_PROBE {
+                a.ldr(8, ZR, XSP, 0);
+            }
         }
     }
 
@@ -1982,8 +1993,11 @@ impl Arm64 {
                         };
                     }
                 }
-                lm::CA_STRUCT => {
+                lm::CA_STRUCT | lm::CA_I128 => {
                     let w = ((arg.size + 7) / 8) as u32;
+                    if arg.kind == lm::CA_I128 && !self.apple {
+                        ii = (ii + 1) / 2 * 2;
+                    }
                     if ii + w <= 8 {
                         for j in 0..w as i64 {
                             a.ldr(8, X16, 19, 144 + 8 * (ii as i64 + j));
@@ -2040,7 +2054,12 @@ impl Arm64 {
         a.mov_imm(X0, 0);
         a.bl(&cb.sym);
         match cb.cret.kind {
-            lm::CR_INT => a.ldr(8, X0, XSP, res),
+            // (Apple's callers expect a narrow integer extended.)
+            lm::CR_INT => a.ldr(cb.cret.size, X0, XSP, res),
+            lm::CR_SINT => {
+                a.ldr(cb.cret.size, X0, XSP, res);
+                a.sign_ext(X0, X0, cb.cret.size);
+            }
             lm::CR_FLOAT => a.ldst_v(if cb.cret.f64 { 8 } else { 4 }, 0, XSP, res, false, true),
             lm::CR_HFA => {
                 let esz = if cb.cret.f64 { 8i64 } else { 4i64 };

@@ -511,3 +511,137 @@ fn host_data_ptr_constant() {
     assert_eq!(bump(), 124);
     assert_eq!(host_val, 124);
 }
+
+/// `for (i: ty = start; i < lim; i += step) { s += k; }`, returning `s`.
+fn count_loop(name: &str, ty: Type, signed: bool, start: i64, lim: i64, step: i64) -> Function {
+    let mut fb = Function::builder(name, Signature::new(vec![Type::I64], Type::I64));
+    let k = fb.param(0);
+    let v_i = fb.declare_var(ty);
+    let v_s = fb.declare_var(Type::I64);
+    let start = fb.iconst(ty, start);
+    let zero = fb.iconst(Type::I64, 0);
+    fb.def_var(v_i, start);
+    fb.def_var(v_s, zero);
+    let hdr = fb.create_block();
+    let body = fb.create_block();
+    let exit = fb.create_block();
+    fb.jump(hdr);
+
+    fb.switch_to_block(hdr);
+    let i = fb.use_var(v_i);
+    let lim = fb.iconst(ty, lim);
+    let more = if signed {
+        fb.icmp_slt(i, lim)
+    } else {
+        fb.icmp_ult(i, lim)
+    };
+    fb.br_if(more, body, exit);
+
+    fb.switch_to_block(body);
+    let s = fb.use_var(v_s);
+    let s1 = fb.add(s, k);
+    fb.def_var(v_s, s1);
+    let i1 = fb.use_var(v_i);
+    let step = fb.iconst(ty, step);
+    let i2 = fb.add(i1, step);
+    fb.def_var(v_i, i2);
+    fb.jump(hdr);
+
+    fb.switch_to_block(exit);
+    let r = fb.use_var(v_s);
+    fb.ret(r);
+    fb.build()
+}
+
+fn run_i64(f: Function, name: &str, x: i64) -> i64 {
+    let mut jit = JitModule::new();
+    jit.define_function(f);
+    let code = jit.finalize().unwrap();
+    let f: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr(name).unwrap()) };
+    f(x)
+}
+
+// Constant bounds the unroller handles: the induction variable's type and
+// signedness decide the trip count.
+#[test]
+fn constant_loops_with_narrow_and_negative_bounds() {
+    for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+        assert_eq!(run_i64(count_loop("neg", ty, true, -3, 3, 1), "neg", 10), 60);
+        assert_eq!(run_i64(count_loop("down", ty, true, -8, -2, 2), "down", 1), 3);
+        assert_eq!(run_i64(count_loop("none", ty, true, 3, -3, 1), "none", 1), 0);
+        assert_eq!(run_i64(count_loop("pos", ty, false, 1, 6, 2), "pos", 1), 3);
+        // As unsigned, -3 is past the limit.
+        assert_eq!(run_i64(count_loop("big", ty, false, -3, 3, 1), "big", 1), 0);
+    }
+    // More than the unroller takes.
+    assert_eq!(run_i64(count_loop("long", Type::I8, true, -100, 100, 1), "long", 1), 200);
+}
+
+// A narrow induction variable that wraps before reaching its limit: 250,
+// 253, 0, 3, ... 252, 255.
+#[test]
+fn constant_loop_that_wraps() {
+    assert_eq!(run_i64(count_loop("wrap8", Type::I8, false, 250, 255, 3), "wrap8", 1), 87);
+}
+
+#[test]
+fn signed_comparisons_of_constants() {
+    let mut fb = Function::builder("cmps", Signature::new(vec![Type::I64], Type::I64));
+    let mut sum = fb.iconst(Type::I64, 0);
+    for ty in [Type::I8, Type::I32, Type::I64] {
+        let a = fb.iconst(ty, -1);
+        let b = fb.iconst(ty, 1);
+        for c in [
+            fb.icmp_slt(a, b),
+            fb.icmp_sle(a, b),
+            fb.icmp_sgt(b, a),
+            fb.icmp_ugt(a, b),
+        ] {
+            let w = fb.zext(c, Type::I64);
+            sum = fb.add(sum, w);
+        }
+    }
+    fb.ret(sum);
+    assert_eq!(run_i64(fb.build(), "cmps", 0), 12);
+}
+
+#[test]
+fn data_is_as_aligned_as_asked() {
+    let mut jit = JitModule::new();
+    for (i, al) in [1u32, 64, 8, 256, 4096].iter().enumerate() {
+        jit.define_rodata(&format!("ro{}", i), &[1, 2, 3], *al);
+        jit.define_data(&format!("rw{}", i), &[1, 2, 3], *al);
+    }
+    let mut fb = Function::builder("f", Signature::new(vec![Type::I64], Type::I64));
+    fb.ret(fb.param(0));
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    for (i, al) in [1usize, 64, 8, 256, 4096].iter().enumerate() {
+        for s in ["ro", "rw"] {
+            let p = code.get_symbol_addr(&format!("{}{}", s, i)).unwrap();
+            assert_eq!(p % *al, 0, "{}{}", s, i);
+        }
+    }
+    for al in [3u32, 8192] {
+        let mut jit = JitModule::new();
+        jit.define_data("d", &[0], al);
+        assert!(jit.finalize().is_err());
+    }
+}
+
+#[test]
+fn stack_slots_are_aligned_to_16_at_most() {
+    for (al, ok) in [(1i64, true), (16, true), (32, false), (3, false)] {
+        let mut fb = Function::builder("f", Signature::new(vec![Type::I64], Type::I64));
+        let slot = fb.create_stack_slot(8, al);
+        let p = fb.stack_addr(slot);
+        let x = fb.param(0);
+        fb.store(x, p, 0);
+        let v = fb.load(Type::I64, p, 0);
+        fb.ret(v);
+        let mut jit = JitModule::new();
+        jit.define_function(fb.build());
+        assert_eq!(jit.finalize().is_ok(), ok, "{}", al);
+    }
+}

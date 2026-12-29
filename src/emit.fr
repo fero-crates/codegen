@@ -127,6 +127,16 @@ impl<'a> Lowerer<'a> {
         }
         sf.entry = Some(blks[0]);
 
+        for sl in f.slots.iter() {
+            // (A frame is aligned to 16 bytes.)
+            if sl.align > 16 || !(sl.align as u64).is_power_of_two() {
+                return Err(format!(
+                    "codegen: function `{}` has a stack slot aligned to {} bytes (a power of two up to 16 can be)",
+                    f.name, sl.align
+                ));
+            }
+        }
+
         // Pass 1: wire CFG edges and validate terminators.
         for bi in 0..f.blocks.len() {
             let mut b = blks[bi];
@@ -296,7 +306,13 @@ impl<'a> Lowerer<'a> {
                     self.vals[inst.id.0] = Some(v);
                 }
                 InstKind::IConst(c) | InstKind::FConst(c) => {
-                    let v = emit_val(self.sf, b, ssa::OP_CONST, sty, c);
+                    // (Kept zero-extended, as the optimizer expects.)
+                    let sh = match ssa::ty_size(sty) {
+                        n if n > 0 && n < 8 => (64 - 8 * n) as u32,
+                        _ => 0,
+                    };
+                    let bits = ((c as u64) << sh >> sh) as i64;
+                    let v = emit_val(self.sf, b, ssa::OP_CONST, sty, bits);
                     self.vals[inst.id.0] = Some(v);
                 }
                 InstKind::SymAddr(sym) => {
@@ -855,8 +871,7 @@ impl<'a> Emitter<'a> {
 
         // User stack slots.
         for sl in self.f.slots.iter() {
-            let align = if sl.align > 16 { 16 } else { sl.align };
-            used = round_up(used + sl.size, align);
+            used = round_up(used + sl.size, sl.align);
             self.slot_offs.push(-used);
         }
 
@@ -1862,7 +1877,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_int_cmp(&mut self, v: Mut<ssa::Value>) -> Cond {
-        let signed = v.aux_int != 0;
+        let signed = v.aux_int & 2 != 0;
         let sz = ssa::ty_size(v.args[0].ty);
         let mut a = self.val_in(v.args[0], machine::I1);
         if sz < 8 {
@@ -2133,7 +2148,12 @@ pub(crate) fn build_object(
     // Emit user static data.
     for d in data.iter() {
         let sec = if d.writable { obj::DATA } else { obj::RO_DATA };
-        let al = if d.align < 1 { 1 } else { d.align as usize };
+        let al = d.align.max(1) as usize;
+        if !al.is_power_of_two() {
+            return Err(format!("the alignment of `{}` ({}) is not a power of two", d.name, al));
+        }
+        // (The section is as aligned as what is in it.)
+        o.align[sec] = o.align[sec].max(al.trailing_zeros());
         let _ = o.define(d.name.as_str(), sec, al, true);
         o.append(sec, d.bytes.as_slice());
     }

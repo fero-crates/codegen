@@ -24,7 +24,7 @@ use crate::{
 };
 
 const IMAGE_BASE: u64 = 0x140000000;
-const SECT_ALIGN: u64 = 0x1000;
+const PAGE: u64 = 0x1000;
 const FILE_ALIGN: u64 = 0x200;
 const STUB_SIZE: u64 = 8;
 
@@ -168,6 +168,8 @@ struct Pe<'a> {
     reloc: Mut<Sec>,
     /// All of them in order (.pdata and .xdata if not empty).
     secs: Vec<Mut<Sec>>,
+    /// The sections' alignment in memory.
+    sect_align: u64,
     // Offsets in .text: the stubs and the entry point; in .data, DATA's
     // (after DATA_CONST).
     stubs_off: u64,
@@ -263,6 +265,7 @@ fn new_pe<'a>(o: &'a Object, opts: &PeLinkOptions) -> Result<Pe<'a>, String> {
         debug: Vec::new(),
         reloc: sec(".reloc", IDATA | READ | DISCARDABLE),
         secs: Vec::new(),
+        sect_align: l::segment_align(o, PAGE),
         stubs_off: 0,
         entry_off: 0,
         entry_refs: Vec::new(),
@@ -308,7 +311,7 @@ impl<'a> Pe<'a> {
         self.rdata.data = o.sects[obj::RO_DATA].clone();
         self.data.data = o.sects[obj::DATA_CONST].clone();
         // (DATA as aligned as its statics: #[repr(align)]; the section
-        // starts on a page.)
+        // is as aligned: sect_align.)
         let mut da = 1u64 << o.align[obj::DATA];
         if da < 16 {
             da = 16;
@@ -489,7 +492,7 @@ impl<'a> Pe<'a> {
         self.secs.push(self.reloc);
         let nsec = self.secs.len() as u64;
         self.headers = align_up(0x80 + 4 + 20 + 240 + 40 * nsec, FILE_ALIGN);
-        let mut rva = align_up(self.headers, SECT_ALIGN);
+        let mut rva = align_up(self.headers, self.sect_align);
         self.text.rva = rva;
         if !self.debug.is_empty() {
             let (ab, info, line) = l::dwarf(
@@ -506,7 +509,7 @@ impl<'a> Pe<'a> {
             self.secs[j].rva = rva;
             rva = align_up(
                 rva + self.secs[j].data.len() as u64 + self.secs[j].zero,
-                SECT_ALIGN,
+                self.sect_align,
             );
             j += 1;
         }
@@ -659,7 +662,7 @@ impl<'a> Pe<'a> {
             let size = (reloc.len() - start) as u32;
             set32(reloc, start + 4, size);
         }
-        self.image_size = align_up(reloc_rva + reloc.len() as u64, SECT_ALIGN);
+        self.image_size = align_up(reloc_rva + reloc.len() as u64, self.sect_align);
     }
 
     // The sections' file offsets; the COFF symbol table after them.
@@ -763,7 +766,7 @@ impl<'a> Pe<'a> {
             put32(b, (self.text.rva + self.entry_off) as u32);
             put32(b, self.text.rva as u32);
             put64(b, IMAGE_BASE);
-            put32(b, SECT_ALIGN as u32);
+            put32(b, self.sect_align as u32);
             put32(b, FILE_ALIGN as u32);
             put16(b, 6); // OS version
             put16(b, 0);

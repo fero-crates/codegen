@@ -20,6 +20,17 @@ pub(crate) fn align_up(x: u64, a: u64) -> u64 {
     (x + a - 1) / a * a
 }
 
+/// The page size to lay o's data sections out with: page, or their
+/// largest alignment (a #[repr(align)] static's) if that is more, so that
+/// the loader places their segments as aligned as their contents.
+pub(crate) fn segment_align(o: &Object, page: u64) -> u64 {
+    let mut a = page;
+    for s in [obj::RO_DATA, obj::DATA_CONST, obj::DATA].iter() {
+        a = a.max(1u64 << o.align[*s]);
+    }
+    a
+}
+
 /// How much of DATA goes into the file: all of it but the zeros at its
 /// end (with no relocation; merge puts the zero statics last), which the
 /// loader fills (zero-fill, as .bss), if there are at least min bytes of

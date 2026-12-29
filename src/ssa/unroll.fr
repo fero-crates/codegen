@@ -57,6 +57,17 @@ fn match_const_step(v: Mut<Value>, iv: Mut<Value>) -> Option<i64> {
     None
 }
 
+/// The value of an integer constant of type t (kept zero-extended), as signed
+/// or unsigned.
+fn const_val(t: Ty, bits: i64, signed: bool) -> i64 {
+    let sh = (64 - 8 * ty_size(t)) as u32;
+    if signed {
+        bits << sh >> sh
+    } else {
+        ((bits as u64) << sh >> sh) as i64
+    }
+}
+
 fn unroll_one(mut f: Mut<Func>) -> bool {
     let d = dom::dominators(f);
     let nb = f.blocks.len();
@@ -142,17 +153,15 @@ fn unroll_one(mut f: Mut<Func>) -> bool {
         let Some(step) = match_const_step(iv.args[latch_idx], iv) else {
             continue;
         };
-        let start_val = start_v.aux_int;
-        let lim_val = lim.aux_int;
-        let unsigned = c.aux_int != 0;
-        if unsigned {
-            if start_val < 0 || lim_val < 0 || lim_val > 1_000_000 {
-                continue;
-            }
-        } else if start_val < -1_000_000
+        let signed = c.aux_int & 2 != 0;
+        let start_val = const_val(iv.ty, start_v.aux_int, signed);
+        let lim_val = const_val(iv.ty, lim.aux_int, signed);
+        // (An unsigned value of 2^63 or more is negative here.)
+        if start_val < -1_000_000
             || start_val > 1_000_000
             || lim_val < -1_000_000
             || lim_val > 1_000_000
+            || (!signed && (start_val < 0 || lim_val < 0))
         {
             continue;
         }
@@ -168,6 +177,11 @@ fn unroll_one(mut f: Mut<Func>) -> bool {
             (lim_val - start_val) / step + 1
         };
         if trip > MAX_TRIP {
+            continue;
+        }
+        // The induction variable must not wrap before the loop ends.
+        let last = start_val + trip * step;
+        if const_val(iv.ty, last, signed) != last {
             continue;
         }
 
@@ -320,7 +334,11 @@ fn unroll_one(mut f: Mut<Func>) -> bool {
             for pi in 0..h_phis.len() {
                 let hp = h_phis[pi];
                 if hp.id == iv.id {
-                    let mut c_iv = f.new_value(OP_CONST, iv.ty, start_val + iter * step);
+                    let mut c_iv = f.new_value(
+                        OP_CONST,
+                        iv.ty,
+                        const_val(iv.ty, start_val + iter * step, false),
+                    );
                     c_iv.block = Some(clones[0]);
                     clones[0].m().values.push(c_iv);
                     vmap.insert(hp.id, c_iv);

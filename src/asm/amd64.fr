@@ -97,7 +97,8 @@ struct Mem {
 }
 
 fn mem(s: &str) -> Option<Mem> {
-    let mut t = s.trim().to_lowercase();
+    let mut t = s.trim();
+    let lower = t.to_lowercase();
     let mut size = 0u32;
     for (p, n) in [
         ("byte ptr", 1u32),
@@ -109,9 +110,9 @@ fn mem(s: &str) -> Option<Mem> {
     ]
     .iter()
     {
-        if t.starts_with(*p) {
+        if lower.starts_with(*p) {
             size = *n;
-            t = t[p.len()..].trim().to_string();
+            t = t[p.len()..].trim();
         }
     }
     if !t.starts_with('[') || !t.ends_with(']') {
@@ -146,12 +147,15 @@ fn mem(s: &str) -> Option<Mem> {
     }
     for x in terms.iter() {
         let tx = x.as_str();
-        if tx == "rip" {
+        if tx.eq_ignore_ascii_case("rip") {
             m.rip = true;
             continue;
         }
         if let Some(i) = tx.find('*') {
             let r = reg(&tx[..i])?;
+            if r.size != 8 || m.index >= 0 {
+                return None;
+            }
             m.index = r.n as i64;
             m.scale = int(&tx[i + 1..])? as u32;
             continue;
@@ -162,13 +166,15 @@ fn mem(s: &str) -> Option<Mem> {
             }
             if m.base < 0 {
                 m.base = r.n as i64;
-            } else {
+            } else if m.index < 0 {
                 m.index = r.n as i64;
+            } else {
+                return None;
             }
             continue;
         }
         if let Some(v) = int(tx) {
-            m.disp += v;
+            m.disp = m.disp.checked_add(v)?;
             continue;
         }
         if m.rip
@@ -182,7 +188,7 @@ fn mem(s: &str) -> Option<Mem> {
         }
         return None;
     }
-    if m.rip && (m.base >= 0 || m.index >= 0) {
+    if m.rip && (m.base >= 0 || m.index >= 0) || m.disp != m.disp as i32 as i64 {
         return None;
     }
     Some(m)
@@ -263,9 +269,6 @@ impl Enc {
     fn rm(&mut self, a: &mut Asm, reg: u32, x: &Opnd) -> Result<(), String> {
         match x {
             Opnd::Reg(r) => {
-                if r.rex8 {
-                    self.i.rex = true;
-                }
                 self.i.rr(reg, r.n);
                 Ok(())
             }
@@ -279,7 +282,7 @@ impl Enc {
                     return Ok(());
                 }
                 let sib = m.base < 0 || m.index >= 0 || (m.base & 7) == 4;
-                if m.base >= 0 && m.index == 4 {
+                if m.index == 4 {
                     return Err("rsp cannot be an index".to_string());
                 }
                 let scale = if sib { ss(m.scale)? } else { 0 };
@@ -444,6 +447,12 @@ fn stmt_bytes(a: &mut Asm, s: &Stmt, pc: i64) -> Result<Vec<u8>, String> {
         }
     }
     let mut e = inst(a, s.op.as_str(), &ops, pc)?;
+    // (Without a REX prefix, spl, bpl, sil and dil are ah, ch, dh and bh.)
+    for x in ops.iter() {
+        if let Opnd::Reg(r) = x {
+            e.i.rex = e.i.rex || r.rex8;
+        }
+    }
     Ok(e.bytes(pc))
 }
 
@@ -484,6 +493,43 @@ fn immv(x: &Opnd) -> Result<i64, String> {
     }
 }
 
+// The size of an operation on two operands: what both have, or the one
+// that has any.
+fn common_size(x: &Opnd, y: &Opnd) -> Result<u32, String> {
+    let (a, b) = (osize(x), osize(y));
+    if a != 0 && b != 0 && a != b {
+        return Err("the operands' sizes differ".to_string());
+    }
+    Ok(if a != 0 { a } else { b })
+}
+
+// The operand x is of a size sizes has (or memory without one).
+fn sized(x: &Opnd, sizes: &[u32]) -> Result<(), String> {
+    let n = osize(x);
+    if sizes.contains(&n) || (n == 0 && matches!(x, Opnd::Mem(_))) {
+        return Ok(());
+    }
+    Err("an operand has the wrong size".to_string())
+}
+
+// An immediate operand of an operation of size bytes, which is its low 1,
+// 2 or 4 bytes (sign-extended to 8), and their number.
+fn put_imm(e: &mut Enc, v: i64, size: u32) -> Result<(), String> {
+    let n = if size == 8 { 4 } else { size };
+    let bits = 8 * n;
+    let max = if size == 8 { 1i64 << 31 } else { 1i64 << bits };
+    if v < -(1i64 << (bits - 1)) || v >= max {
+        return Err(format!("immediate {} out of range", v));
+    }
+    e.imm(v, n as usize);
+    Ok(())
+}
+
+// An immediate byte.
+fn put_imm8(e: &mut Enc, x: &Opnd) -> Result<(), String> {
+    put_imm(e, immv(x)?, 1)
+}
+
 // The size prefix and REX.W of an integer operation of size bytes.
 fn int_size(e: &mut Enc, size: u32) -> Result<(), String> {
     match size {
@@ -515,7 +561,7 @@ fn sse(a: &mut Asm, pre: u8, op: &[u8], ops: &[Opnd], imm: bool) -> Result<Enc, 
     }
     e.rm(a, rnum(&ops[0])?, &ops[1])?;
     if imm {
-        e.imm(immv(&ops[2])?, 1);
+        put_imm8(&mut e, &ops[2])?;
     }
     Ok(e)
 }
@@ -531,7 +577,7 @@ fn sse_shift(a: &mut Asm, op: u8, digit: u32, ops: &[Opnd]) -> Result<Enc, Strin
     e.op(0x0f);
     e.op(op);
     e.rm(a, digit, &ops[0])?;
-    e.imm(immv(&ops[1])?, 1);
+    put_imm8(&mut e, &ops[1])?;
     Ok(e)
 }
 
@@ -565,6 +611,7 @@ fn control(a: &mut Asm, op: &str, ops: &[Opnd], pc: i64) -> Result<Enc, String> 
     if (op == "call" || op == "jmp") && ops.len() == 1 {
         if let Opnd::Label(_) = &ops[0] {
         } else {
+            sized(&ops[0], &[8])?;
             e.op(0xff);
             e.rm(a, if op == "call" { 2 } else { 4 }, &ops[0])?;
             return Ok(e);
@@ -586,6 +633,9 @@ fn control(a: &mut Asm, op: &str, ops: &[Opnd], pc: i64) -> Result<Enc, String> 
         let len = e.i.len() as i64;
         e.imm(to - (pc + len), 4);
         return Ok(e);
+    }
+    if matches!(op, "ret" | "nop" | "int3" | "cpuid" | "cqo" | "ud2" | "hlt") {
+        want(ops, 0)?;
     }
     match op {
         "ret" => {
@@ -613,6 +663,7 @@ fn control(a: &mut Asm, op: &str, ops: &[Opnd], pc: i64) -> Result<Enc, String> 
         }
         "push" | "pop" => {
             want(ops, 1)?;
+            sized(&ops[0], &[8])?;
             let n = rnum(&ops[0])?;
             e.op(if op == "push" { 0x50 } else { 0x58 });
             e.opreg(n);
@@ -636,6 +687,14 @@ fn control(a: &mut Asm, op: &str, ops: &[Opnd], pc: i64) -> Result<Enc, String> 
     }
 }
 
+// The operands of an operation that has no form for bytes.
+fn wide(x: &Opnd, y: &Opnd) -> Result<(), String> {
+    if common_size(x, y)? == 1 {
+        return Err("the instruction does not take bytes".to_string());
+    }
+    Ok(())
+}
+
 // The integer instructions.
 fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
     let mut e = enc();
@@ -644,6 +703,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
             return Err("bad condition".to_string());
         };
         want(ops, 2)?;
+        wide(&ops[0], &ops[1])?;
         int_size(&mut e, osize(&ops[0]))?;
         e.op(0x0f);
         e.op(0x40 + c);
@@ -655,6 +715,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
             return Err("bad condition".to_string());
         };
         want(ops, 1)?;
+        sized(&ops[0], &[1])?;
         e.op(0x0f);
         e.op(0x90 + c);
         e.rm(a, 0, &ops[0])?;
@@ -673,11 +734,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
                 "xor" => 6,
                 _ => 7,
             };
-            let size = if osize(&ops[0]) != 0 {
-                osize(&ops[0])
-            } else {
-                osize(&ops[1])
-            };
+            let size = common_size(&ops[0], &ops[1])?;
             int_size(&mut e, size)?;
             match &ops[1] {
                 Opnd::Imm(v) => {
@@ -688,24 +745,12 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
                     } else {
                         e.op(if size == 1 { 0x80 } else { 0x81 });
                         e.rm(a, k, &ops[0])?;
-                        e.imm(
-                            *v,
-                            if size == 1 {
-                                1
-                            } else if size == 2 {
-                                2
-                            } else {
-                                4
-                            },
-                        );
+                        put_imm(&mut e, *v, size)?;
                     }
                 }
                 Opnd::Reg(r) => {
                     e.op((k * 8 + (if size == 1 { 0 } else { 1 })) as u8);
                     e.rm(a, r.n, &ops[0])?;
-                    if r.rex8 {
-                        e.i.rex = true;
-                    }
                 }
                 Opnd::Mem(_) => {
                     e.op((k * 8 + (if size == 1 { 2 } else { 3 })) as u8);
@@ -717,22 +762,13 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         }
         "test" => {
             want(ops, 2)?;
-            let size = osize(&ops[0]);
+            let size = common_size(&ops[0], &ops[1])?;
             int_size(&mut e, size)?;
             match &ops[1] {
                 Opnd::Imm(v) => {
                     e.op(if size == 1 { 0xf6 } else { 0xf7 });
                     e.rm(a, 0, &ops[0])?;
-                    e.imm(
-                        *v,
-                        if size == 1 {
-                            1
-                        } else if size == 2 {
-                            2
-                        } else {
-                            4
-                        },
-                    );
+                    put_imm(&mut e, *v, size)?;
                 }
                 _ => {
                     e.op(if size == 1 { 0x84 } else { 0x85 });
@@ -743,11 +779,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         }
         "mov" => {
             want(ops, 2)?;
-            let size = if osize(&ops[0]) != 0 {
-                osize(&ops[0])
-            } else {
-                osize(&ops[1])
-            };
+            let size = common_size(&ops[0], &ops[1])?;
             int_size(&mut e, size)?;
             match (&ops[0], &ops[1]) {
                 (Opnd::Reg(d), Opnd::Imm(v)) => {
@@ -760,41 +792,23 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
                         e.rm(a, 0, &ops[0])?;
                         e.imm(*v, 4);
                     } else {
-                        if d.rex8 {
-                            e.i.rex = true;
-                        }
                         e.op(if size == 1 { 0xb0 } else { 0xb8 });
                         e.opreg(d.n);
-                        e.imm(*v, size as usize);
+                        put_imm(&mut e, *v, size)?;
                     }
                 }
                 (Opnd::Mem(_), Opnd::Imm(v)) => {
                     e.op(if size == 1 { 0xc6 } else { 0xc7 });
                     e.rm(a, 0, &ops[0])?;
-                    e.imm(
-                        *v,
-                        if size == 1 {
-                            1
-                        } else if size == 2 {
-                            2
-                        } else {
-                            4
-                        },
-                    );
+                    put_imm(&mut e, *v, size)?;
                 }
                 (_, Opnd::Reg(s)) => {
                     e.op(if size == 1 { 0x88 } else { 0x89 });
                     e.rm(a, s.n, &ops[0])?;
-                    if s.rex8 {
-                        e.i.rex = true;
-                    }
                 }
                 (Opnd::Reg(d), Opnd::Mem(_)) => {
                     e.op(if size == 1 { 0x8a } else { 0x8b });
                     e.rm(a, d.n, &ops[1])?;
-                    if d.rex8 {
-                        e.i.rex = true;
-                    }
                 }
                 _ => return Err("bad operands".to_string()),
             }
@@ -804,6 +818,9 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
             want(ops, 2)?;
             int_size(&mut e, osize(&ops[0]))?;
             let from = osize(&ops[1]);
+            if from >= osize(&ops[0]) {
+                return Err("movzx/movsx to a larger register".to_string());
+            }
             e.op(0x0f);
             let b: u8 = if op == "movzx" { 0xb6 } else { 0xbe };
             e.op(if from == 1 {
@@ -818,6 +835,10 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         }
         "lea" => {
             want(ops, 2)?;
+            sized(&ops[0], &[2, 4, 8])?;
+            if !matches!(&ops[1], Opnd::Mem(_)) {
+                return Err("lea takes an address".to_string());
+            }
             int_size(&mut e, osize(&ops[0]))?;
             e.op(0x8d);
             e.rm(a, rnum(&ops[0])?, &ops[1])?;
@@ -854,7 +875,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
                 Opnd::Imm(v) => {
                     e.op(if size == 1 { 0xc0 } else { 0xc1 });
                     e.rm(a, k, &ops[0])?;
-                    e.imm(*v, 1);
+                    put_imm(&mut e, *v, 1)?;
                 }
                 Opnd::Reg(r) => {
                     if r.n != 1 || r.size != 1 {
@@ -871,12 +892,14 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
             if ops.len() < 2 || ops.len() > 3 {
                 return Err("expected 2 or 3 operands".to_string());
             }
-            int_size(&mut e, osize(&ops[0]))?;
+            wide(&ops[0], &ops[1])?;
+            let size = osize(&ops[0]);
+            int_size(&mut e, size)?;
             if ops.len() == 3 {
                 let v = immv(&ops[2])?;
                 e.op(if v >= -128 && v <= 127 { 0x6b } else { 0x69 });
                 e.rm(a, rnum(&ops[0])?, &ops[1])?;
-                e.imm(v, if v >= -128 && v <= 127 { 1 } else { 4 });
+                put_imm(&mut e, v, if v >= -128 && v <= 127 { 1 } else { size })?;
             } else {
                 e.op(0x0f);
                 e.op(0xaf);
@@ -886,6 +909,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         }
         "bswap" => {
             want(ops, 1)?;
+            sized(&ops[0], &[4, 8])?;
             int_size(&mut e, osize(&ops[0]))?;
             let n = rnum(&ops[0])?;
             e.op(0x0f);
@@ -897,9 +921,12 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         // lock_ forms with the lock prefix.
         "xchg" | "cmpxchg" | "xadd" | "lock_cmpxchg" | "lock_xadd" => {
             want(ops, 2)?;
-            let size = osize(&ops[1]);
+            let size = common_size(&ops[0], &ops[1])?;
             int_size(&mut e, size)?;
             if op.starts_with("lock_") {
+                if rnum(&ops[0]).is_ok() {
+                    return Err("lock takes a memory destination".to_string());
+                }
                 e.i.prefix(0xf0);
             }
             let o: u8 = if op == "xchg" {
@@ -916,13 +943,12 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
                 _ => return Err("the second operand is a register".to_string()),
             };
             e.rm(a, r.n, m)?;
-            if r.rex8 {
-                e.i.rex = true;
-            }
             Ok(e)
         }
         "movsxd" => {
             want(ops, 2)?;
+            sized(&ops[0], &[8])?;
+            sized(&ops[1], &[4])?;
             e.i.w = true;
             e.op(0x63);
             e.rm(a, rnum(&ops[0])?, &ops[1])?;
@@ -930,6 +956,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         }
         "bsf" | "bsr" => {
             want(ops, 2)?;
+            wide(&ops[0], &ops[1])?;
             int_size(&mut e, osize(&ops[0]))?;
             e.op(0x0f);
             e.op(if op == "bsf" { 0xbc } else { 0xbd });
@@ -939,7 +966,8 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         // bt/bts/btr/btc r/m, r (0F A3/AB/B3/BB) or imm8 (0F BA /4-/7).
         "bt" | "bts" | "btr" | "btc" => {
             want(ops, 2)?;
-            int_size(&mut e, osize(&ops[0]))?;
+            wide(&ops[0], &ops[1])?;
+            int_size(&mut e, common_size(&ops[0], &ops[1])?)?;
             let k: u32 = match op {
                 "bt" => 4,
                 "bts" => 5,
@@ -951,7 +979,7 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
                 Opnd::Imm(v) => {
                     e.op(0xba);
                     e.rm(a, k, &ops[0])?;
-                    e.imm(*v, 1);
+                    put_imm(&mut e, *v, 1)?;
                 }
                 _ => {
                     e.op((0xa3 + 8 * (k - 4)) as u8);
@@ -964,8 +992,59 @@ fn integer(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
     }
 }
 
+// The operands of a vector instruction: the size of its memory operand, and
+// the general purpose registers it takes (at gp, of a size of sizes).
+fn vector_operands(op: &str, ops: &[Opnd]) -> Result<(), String> {
+    let (size, gp, sizes): (u32, usize, &[u32]) = match op {
+        "movq" => (8, 2, &[8]),
+        "movd" => (4, 2, &[4]),
+        "pinsrq" => (8, 1, &[8]),
+        "pinsrd" => (4, 1, &[4]),
+        "pextrq" => (8, 0, &[8]),
+        "pextrd" => (4, 0, &[4]),
+        "cvtsi2sd" | "cvtsi2ss" => (0, 1, &[4, 8]),
+        "cvttsd2si" => (8, 0, &[4, 8]),
+        "cvttss2si" => (4, 0, &[4, 8]),
+        "movmskps" | "movmskpd" => (0, 0, &[4, 8]),
+        "movlps" | "movhps" | "movlpd" | "movhpd" | "cvtps2pd" | "cvtsd2ss" | "ucomisd" => {
+            (8, 3, &[])
+        }
+        "cvtss2sd" | "ucomiss" => (4, 3, &[]),
+        _ if op.ends_with("sd") => (8, 3, &[]),
+        _ if op.ends_with("ss") => (4, 3, &[]),
+        _ => (16, 3, &[]),
+    };
+    let mut xmms = 0;
+    for i in 0..ops.len() {
+        match &ops[i] {
+            Opnd::Reg(r) if r.size == 16 && i != gp => xmms += 1,
+            Opnd::Reg(r) if r.size != 16 && (i == gp || gp == 2) && sizes.contains(&r.size) => {}
+            Opnd::Reg(_) => return Err("an operand is of the wrong registers".to_string()),
+            Opnd::Mem(m) if m.size != 0 && size != 0 && m.size != size => {
+                return Err("the memory operand has the wrong size".to_string());
+            }
+            Opnd::Mem(m) if size == 0 && !sizes.contains(&m.size) => {
+                return Err("the memory operand's size is unknown or wrong".to_string());
+            }
+            _ => {}
+        }
+    }
+    if xmms == 0 {
+        return Err("expected an xmm register".to_string());
+    }
+    Ok(())
+}
+
 // The SSE (and AES-NI, SHA, PCLMULQDQ) instructions.
 fn vector(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
+    let r = vector_inst(a, op, ops);
+    if r.is_ok() {
+        vector_operands(op, ops)?;
+    }
+    r
+}
+
+fn vector_inst(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
     let mut e = enc();
     match op {
         // SSE moves.
@@ -1004,6 +1083,9 @@ fn vector(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         }
         "movlps" | "movhps" | "movlpd" | "movhpd" => {
             want(ops, 2)?;
+            if rnum(&ops[0]).is_ok() && rnum(&ops[1]).is_ok() {
+                return Err(format!("{} loads or stores", op));
+            }
             let (pre, load, store): (u8, u8, u8) = match op {
                 "movlps" => (0, 0x12, 0x13),
                 "movhps" => (0, 0x16, 0x17),
@@ -1027,6 +1109,9 @@ fn vector(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
             want(ops, 2)?;
             let wide = op == "movq";
             if is_xmm(&ops[0]) && is_xmm(&ops[1]) {
+                if !wide {
+                    return Err("movd moves to or from an xmm register".to_string());
+                }
                 // movq xmm, xmm: F3 0F 7E.
                 e.i.prefix(0xf3);
                 e.op(0x0f);
@@ -1092,6 +1177,9 @@ fn vector(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
         // not as a third operand).
         "sha256rnds2" => {
             if ops.len() == 3 {
+                if !is_xmm(&ops[2]) || rnum(&ops[2])? != 0 {
+                    return Err("the third operand is xmm0".to_string());
+                }
                 let two = ops[..2].to_vec();
                 return sse(a, 0, &[0x0f, 0x38, 0xcb], &two, false);
             }
@@ -1168,7 +1256,7 @@ fn vector(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
             e.op(0x3a);
             e.op(0x22);
             e.rm(a, rnum(&ops[0])?, &ops[1])?;
-            e.imm(immv(&ops[2])?, 1);
+            put_imm8(&mut e, &ops[2])?;
             Ok(e)
         }
         "pextrq" | "pextrd" => {
@@ -1179,7 +1267,7 @@ fn vector(a: &mut Asm, op: &str, ops: &[Opnd]) -> Result<Enc, String> {
             e.op(0x3a);
             e.op(0x16);
             e.rm(a, rnum(&ops[1])?, &ops[0])?;
-            e.imm(immv(&ops[2])?, 1);
+            put_imm8(&mut e, &ops[2])?;
             Ok(e)
         }
         // Scalar floating point: F2 (double) or F3 (single) 0F op.
