@@ -394,18 +394,20 @@ impl Asm {
         self.emit(e::ldst_imm9(3, false, 0, off, e::POST, rn, rt));
     }
 
-    /// rd = rn + off for any offset (rn may be SP).
+    /// rd = rn + off for any offset (rn may be SP). If rd is rn, an offset of
+    /// 4096 or more uses X17 as a temporary.
     fn addr_of(&mut self, rd: R, rn: R, off: i64) {
         if off >= 0 && off < 4096 {
             self.add_imm(rd, rn, off);
         } else if off < 0 && off > -4096 {
             self.sub_imm(rd, rn, -off);
         } else {
-            if rd == rn {
-                panic!("arm64: AddrOf with rd == rn and a large offset");
+            let t = if rd == rn { X17 } else { rd };
+            if t == rn {
+                panic!("arm64: X17 used with a large offset");
             }
-            self.mov_imm(rd, off);
-            self.add_ext(rd, rn, rd);
+            self.mov_imm(t, off);
+            self.add_ext(rd, rn, t);
         }
     }
 
@@ -1220,12 +1222,18 @@ impl Machine for Arm64 {
             a.data2(e::UDIV, d, n, k);
         } else if op == lm::MULHI_U {
             a.umulh(d, n, k);
-        } else if op == lm::REM_S {
-            a.data2(e::SDIV, X17, n, k);
-            a.msub(d, X17, k, n);
-        } else if op == lm::REM_U {
-            a.data2(e::UDIV, X17, n, k);
-            a.msub(d, X17, k, n);
+        } else if op == lm::REM_S || op == lm::REM_U {
+            // The quotient goes to I2 or T1, whichever is no operand (msub
+            // reads both of them again).
+            let q = if n != X17 && k != X17 {
+                X17
+            } else if n != X14 && k != X14 {
+                X14
+            } else {
+                X16
+            };
+            a.data2(if op == lm::REM_S { e::SDIV } else { e::UDIV }, q, n, k);
+            a.msub(d, q, k, n);
         }
     }
 

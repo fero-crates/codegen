@@ -1462,6 +1462,14 @@ impl<'a> Emitter<'a> {
             | ssa::OP_SHR => {
                 self.emit_int_bin(v);
             }
+            ssa::OP_MULHI => {
+                // (The optimizer's division by a constant.)
+                let a = self.val_in(v.args[0], machine::I1);
+                let b = self.val_in(v.args[1], machine::I2);
+                let d = self.dst_reg(v, machine::V1);
+                self.m.arith(machine::MULHI_U, d, a, b);
+                self.store_out(v, d);
+            }
             ssa::OP_SHOP => {
                 let a = self.val_in(v.args[0], machine::I1);
                 let b = self.val_in(v.args[1], machine::I2);
@@ -1765,17 +1773,25 @@ impl<'a> Emitter<'a> {
             && self.al.slot[v.args[1].id as usize] < 0
         {
             let c = v.args[1].aux_int;
+            // (Narrow constants are kept zero-extended: a negative one is
+            // small again as a signed number.)
+            let sc = if sz > 0 && sz < 8 {
+                let up = (64 - 8 * sz) as u32;
+                c << up >> up
+            } else {
+                c
+            };
             match v.op {
                 ssa::OP_ADD => {
                     let a = self.val_in(v.args[0], machine::V1);
-                    self.m.addr_of(d, a, c);
+                    self.m.addr_of(d, a, sc);
                     self.mask_narrow(d, v.ty);
                     self.store_out(v, d);
                     return;
                 }
                 ssa::OP_SUB => {
                     let a = self.val_in(v.args[0], machine::V1);
-                    self.m.addr_of(d, a, c.wrapping_neg());
+                    self.m.addr_of(d, a, sc.wrapping_neg());
                     self.mask_narrow(d, v.ty);
                     self.store_out(v, d);
                     return;

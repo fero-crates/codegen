@@ -645,3 +645,186 @@ fn stack_slots_are_aligned_to_16_at_most() {
         assert_eq!(jit.finalize().is_ok(), ok, "{}", al);
     }
 }
+
+/// `op(x, c)` of type `ty`, the result zero-extended.
+fn const_op(ty: Type, op: &str, c: i64, x: i64, optimize: bool) -> i64 {
+    let mut fb = Function::builder("f", Signature::new(vec![Type::I64], Type::I64));
+    fb.set_optimize(optimize);
+    let x1 = if ty == Type::I64 {
+        fb.param(0)
+    } else {
+        fb.trunc(fb.param(0), ty)
+    };
+    let k = fb.iconst(ty, c);
+    let r = match op {
+        "add" => fb.add(x1, k),
+        "sub" => fb.sub(x1, k),
+        "sdiv" => fb.sdiv(x1, k),
+        "udiv" => fb.udiv(x1, k),
+        "srem" => fb.srem(x1, k),
+        "urem" => fb.urem(x1, k),
+        _ => panic!("{}", op),
+    };
+    let r = if ty == Type::I64 {
+        r
+    } else {
+        fb.zext(r, Type::I64)
+    };
+    fb.ret(r);
+    run_i64(fb.build(), "f", x)
+}
+
+/// What `const_op` should give.
+fn const_op_expected(ty: Type, op: &str, c: i64, x: i64) -> i64 {
+    let sh = (64 - 8 * ty.size()) as u32;
+    let (sx, sc) = (x << sh >> sh, c << sh >> sh);
+    let (ux, uc) = ((x as u64) << sh >> sh, (c as u64) << sh >> sh);
+    let r = match op {
+        "add" => x.wrapping_add(c),
+        "sub" => x.wrapping_sub(c),
+        "sdiv" => sx.wrapping_div(sc),
+        "udiv" => (ux / uc) as i64,
+        "srem" => sx.wrapping_rem(sc),
+        _ => (ux % uc) as i64,
+    };
+    ((r as u64) << sh >> sh) as i64
+}
+
+// Constants of every size as operands: past an immediate's 12 or 32 bits,
+// negative narrow ones, and the divisions the optimizer turns into
+// multiplications.
+#[test]
+fn arithmetic_with_constants() {
+    let consts = [
+        1i64,
+        -1,
+        3,
+        7,
+        -7,
+        10,
+        32,
+        4095,
+        4096,
+        -4096,
+        100_000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        -0x8000_0001,
+        1 << 36,
+        i64::MAX,
+        i64::MIN,
+        0x9e37_79b9_7f4a_7c15u64 as i64,
+    ];
+    for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+        let bits = (8 * ty.size()) as u32;
+        for c in consts {
+            if c << (64 - bits) == 0 {
+                continue;
+            }
+            for op in ["add", "sub", "sdiv", "udiv", "srem", "urem"] {
+                for x in [0i64, 1, 100, 4097, -1, -100_000, 1 << 40, i64::MIN + 5] {
+                    for optimize in [false, true] {
+                        assert_eq!(
+                            const_op(ty, op, c, x, optimize),
+                            const_op_expected(ty, op, c, x),
+                            "{:?} {} {} {} {}",
+                            ty,
+                            op,
+                            x,
+                            c,
+                            optimize
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Remainders of values in registers and on the stack (more live values
+// than registers).
+#[test]
+fn remainders_of_variables() {
+    for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+        for signed in [false, true] {
+            let mut fb =
+                Function::builder("f", Signature::new(vec![Type::I64, Type::I64], Type::I64));
+            let mut xs = Vec::new();
+            for i in 0..40 {
+                let k = fb.iconst(Type::I64, 3 * i + 1);
+                let x = fb.mul(fb.param(0), k);
+                xs.push(if ty == Type::I64 { x } else { fb.trunc(x, ty) });
+            }
+            let mut d = fb.param(1);
+            if ty != Type::I64 {
+                d = fb.trunc(d, ty);
+            }
+            let mut sum = fb.iconst(Type::I64, 0);
+            for x in xs.iter() {
+                let r = if signed {
+                    fb.srem(*x, d)
+                } else {
+                    fb.urem(*x, d)
+                };
+                let r = if ty == Type::I64 {
+                    r
+                } else {
+                    fb.zext(r, Type::I64)
+                };
+                let k = fb.iconst(Type::I64, 31);
+                let s = fb.mul(sum, k);
+                sum = fb.add(s, r);
+            }
+            fb.ret(sum);
+            let mut jit = JitModule::new();
+            jit.define_function(fb.build());
+            let code = jit.finalize().unwrap();
+            let f: extern "C" fn(i64, i64) -> i64 =
+                unsafe { std::mem::transmute(code.get_fn_ptr("f").unwrap()) };
+            for (x, d) in [(1i64, 7i64), (-5, 100), (12345, -3), (i64::MAX, 127)] {
+                let op = if signed { "srem" } else { "urem" };
+                let mut want = 0i64;
+                for i in 0..40 {
+                    let r = const_op_expected(ty, op, d, x.wrapping_mul(3 * i + 1));
+                    want = want.wrapping_mul(31).wrapping_add(r);
+                }
+                assert_eq!(f(x, d), want, "{:?} {} {} {}", ty, op, x, d);
+            }
+        }
+    }
+}
+
+// Offsets past 32 bits, to memory and to an address.
+#[test]
+fn large_offsets() {
+    let far = 1i64 << 33;
+    let cell = [11i64, 22];
+    let mut out = [0i64; 2];
+    let mut fb = Function::builder(
+        "f",
+        Signature::new(vec![Type::Ptr, Type::Ptr, Type::F64], Type::I64),
+    );
+    let v = fb.load(Type::I64, fb.param(0), far + 8);
+    fb.store(v, fb.param(1), far);
+    fb.store(fb.param(2), fb.param(1), far + 8);
+    let back = fb.load(Type::F64, fb.param(1), far + 8);
+    let n = fb.float_to_int(back, true, Type::I64);
+    let k = fb.iconst(Type::I64, far);
+    let p = fb.ptr_add(fb.param(0), k);
+    let w = fb.load(Type::I64, p, 0);
+    let s = fb.add(n, w);
+    fb.ret(s);
+    let mut jit = JitModule::new();
+    jit.define_function(fb.build());
+    let code = jit.finalize().unwrap();
+    let f: extern "C" fn(i64, i64, f64) -> i64 =
+        unsafe { std::mem::transmute(code.get_fn_ptr("f").unwrap()) };
+    let r = f(
+        cell.as_ptr() as i64 - far,
+        out.as_mut_ptr() as i64 - far,
+        1000.0,
+    );
+    assert_eq!(r, 1011);
+    assert_eq!(out, [22, 1000.0f64.to_bits() as i64]);
+}

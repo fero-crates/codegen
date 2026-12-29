@@ -191,6 +191,29 @@ impl Asm {
         self.put(&e::rr(w, op, reg, rm));
     }
 
+    /// [base + disp] as an operand can have it: a displacement of more than
+    /// 32 bits is added to the base in r9 (I2).
+    fn reach(&mut self, base: R, disp: i64) -> (R, i64) {
+        if disp == (disp as i32) as i64 {
+            return (base, disp);
+        }
+        if base == R9 {
+            panic!("amd64: r9 used with a large offset");
+        }
+        self.mov_imm(R9, disp);
+        self.add(R9, base);
+        (R9, 0)
+    }
+
+    /// The same for an instruction that reads x too.
+    fn reach_with(&mut self, x: R, base: R, disp: i64) -> (R, i64) {
+        let (b, d) = self.reach(base, disp);
+        if b != base && x == R9 {
+            panic!("amd64: r9 used with a large offset");
+        }
+        (b, d)
+    }
+
     /// op with a memory operand [base + disp] (force: a REX prefix, for the
     /// byte registers spl-dil).
     fn op_rm(&mut self, w: bool, op: u32, reg: R, base: R, disp: i64, force: bool) {
@@ -251,6 +274,7 @@ impl Asm {
 
     /// Reads size bytes zero-extended.
     fn load(&mut self, size: i64, dst: R, base: R, disp: i64) {
+        let (base, disp) = self.reach(base, disp);
         if size == 1 {
             self.op_rm(true, e::MOVZX8, dst, base, disp, false);
         } else if size == 2 {
@@ -261,6 +285,7 @@ impl Asm {
     }
 
     fn store(&mut self, size: i64, src: R, base: R, disp: i64) {
+        let (base, disp) = self.reach_with(src, base, disp);
         if size == 1 {
             self.op_rm(false, 0x88, src, base, disp, src >= 4 && src < 8);
         } else {
@@ -278,6 +303,7 @@ impl Asm {
     }
 
     fn store_zero(&mut self, size: i64, base: R, disp: i64) {
+        let (base, disp) = self.reach(base, disp);
         let op = if size == 1 { 0xC6 } else { e::MOV_RM_IMM };
         let mut i = e::rm(size == 8, op, 0, &e::mem(base, disp));
         if size == 2 {
@@ -295,6 +321,12 @@ impl Asm {
     }
 
     fn lea(&mut self, dst: R, base: R, disp: i64) {
+        if disp != (disp as i32) as i64 && dst != base {
+            self.mov_imm(dst, disp);
+            self.add(dst, base);
+            return;
+        }
+        let (base, disp) = self.reach(base, disp);
         self.op_rm(true, e::LEA, dst, base, disp, false);
     }
 
@@ -520,6 +552,7 @@ impl Asm {
 
     /// An SSE op (0x0F op) with a memory operand [base + disp].
     fn sse_mem(&mut self, prefix: u8, op: u32, reg: R, base: R, disp: i64) {
+        let (base, disp) = self.reach(base, disp);
         let mut i = e::rm(false, 0x0F00 | op, reg, &e::mem(base, disp));
         i.prefix(prefix);
         self.put(&i);
