@@ -234,3 +234,23 @@ async fn custom_entry_and_multi_object_merge() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(code, Some(21));
 }
+
+// "x.i" is the initializer of "x" only for the Fero compiler (which gives
+// `init_nop_sym`): any other names may end so.
+#[test]
+fn merge_takes_any_symbol_names() {
+    let mut o = codegen::obj::new_object("arm64");
+    let text = codegen::obj::TEXT;
+    let ret: [u8; 4] = [0xc0, 0x03, 0x5f, 0xd6];
+    o.define("main", text, 4, true);
+    o.append(text, &[0, 0, 0, 0x94]);
+    o.append(text, &ret);
+    o.define("foo.i", text, 4, false);
+    o.append(text, &ret);
+    o.define("foo", text, 4, false);
+    o.append(text, &ret);
+    o.reloc(text, 0, codegen::obj::CALL32, "foo.i");
+    let m = codegen::merge::merge(&[o]).unwrap();
+    assert!(m.syms.iter().any(|s| s.name == "foo.i"));
+    assert!(!m.syms.iter().any(|s| s.name == "foo"));
+}

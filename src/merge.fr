@@ -520,6 +520,9 @@ struct MergeState {
     defs: Vec<(i64, usize, usize)>,
     // Static initialized by `<name>.i`: -2 = uncomputed; -1 = none; >=0 = gid.
     init_of: Vec<i64>,
+    // Whether `<base>.i` is the initializer of `<base>` (if there is a symbol
+    // to put in the place of its calls).
+    init_rule: bool,
     // Whether a dyn method key has been called.
     called: Vec<bool>,
 }
@@ -535,6 +538,7 @@ impl MergeState {
             index_all_names,
             defs: Vec::new(),
             init_of: Vec::new(),
+            init_rule: false,
             called: Vec::new(),
         }
     }
@@ -681,6 +685,9 @@ impl MergeState {
         let cur = self.init_of[id];
         if cur != -2 {
             return cur;
+        }
+        if !self.init_rule {
+            return -1;
         }
         if !self.g.names[id].ends_with(".i") {
             self.init_of[id] = -1;
@@ -922,6 +929,7 @@ pub fn merge_with(parts: &[Mut<Object>], opts: &MergeOptions) -> Result<Mut<Obje
         },
         None => -1,
     };
+    ms.init_rule = nop >= 0;
     // Always retain eager registration statics matching `opts.retain_contains`.
     if !opts.retain_contains.is_empty() {
         let neager = ms.g.names.len();
