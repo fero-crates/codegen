@@ -867,3 +867,110 @@ fn unrolled_loop_uses_its_condition() {
     // ((((5 * 3 + 1) * 3 + 1) * 3 + 1) * 3 + 1)
     assert_eq!(run_i64(fb.build(), "f", 5), 445);
 }
+
+// A shift count is taken modulo the width, constant or not.
+#[test]
+fn shift_counts_wrap() {
+    for (ty, mask) in [
+        (Type::I8, 0xffi64),
+        (Type::I16, 0xffff),
+        (Type::I32, 0xffff_ffff),
+        (Type::I64, -1),
+    ] {
+        let bits = 8 * ty.size();
+        for op in ["shl", "ushr", "sshr"] {
+            for n in [0, 1, bits - 1, bits, bits + 1, 64, 65, 127] {
+                let build = |konst: bool, optimize: bool| {
+                    let mut fb = Function::builder("f", Signature::new(vec![Type::I64], Type::I64));
+                    fb.set_optimize(optimize);
+                    let wide = fb.iconst(Type::I64, 0x8182_8384_8586_8788u64 as i64);
+                    let a = if ty == Type::I64 {
+                        wide
+                    } else {
+                        fb.trunc(wide, ty)
+                    };
+                    let c = if konst {
+                        fb.iconst(Type::I64, n)
+                    } else {
+                        fb.param(0)
+                    };
+                    let c = if ty == Type::I64 { c } else { fb.trunc(c, ty) };
+                    let r = match op {
+                        "shl" => fb.shl(a, c),
+                        "ushr" => fb.ushr(a, c),
+                        _ => fb.sshr(a, c),
+                    };
+                    let r = if ty == Type::I64 {
+                        r
+                    } else {
+                        fb.zext(r, Type::I64)
+                    };
+                    fb.ret(r);
+                    run_i64(fb.build(), "f", n)
+                };
+                let a = 0x8182_8384_8586_8788u64 & mask as u64;
+                let by = (n % bits) as u32;
+                let up = (64 - bits) as u32;
+                let want = match op {
+                    "shl" => (a << by) as i64,
+                    "ushr" => (a >> by) as i64,
+                    _ => (a as i64) << up >> up >> by,
+                } & mask;
+                for konst in [false, true] {
+                    for optimize in [false, true] {
+                        let got = build(konst, optimize);
+                        assert_eq!(got, want, "{} {:?} by {} ({} {})", op, ty, n, konst, optimize);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `do { *p += 3; k += 1 } while (*p < n)` in the entry block itself.
+#[test]
+fn loop_in_the_entry_block() {
+    for optimize in [false, true] {
+        let mut cell = 0i64;
+        let sig = Signature::new(vec![Type::Ptr, Type::I64], Type::I64);
+        let mut fb = Function::builder("f", sig);
+        fb.set_optimize(optimize);
+        let entry = fb.entry_block();
+        let exit = fb.create_block();
+        let old = fb.load(Type::I64, fb.param(0), 0);
+        let three = fb.iconst(Type::I64, 3);
+        let new = fb.add(old, three);
+        fb.store(new, fb.param(0), 0);
+        let more = fb.icmp_slt(new, fb.param(1));
+        fb.br_if(more, entry, exit);
+        fb.switch_to_block(exit);
+        let last = fb.phi(Type::I64);
+        fb.add_phi_incoming(last, entry, new);
+        fb.ret(last);
+        let mut jit = JitModule::new();
+        jit.define_function(fb.build());
+        let code = jit.finalize().unwrap();
+        let f: extern "C" fn(*mut i64, i64) -> i64 =
+            unsafe { std::mem::transmute(code.get_fn_ptr("f").unwrap()) };
+        assert_eq!(f(&mut cell as *mut i64, 10), 12);
+        assert_eq!(cell, 12);
+    }
+}
+
+#[test]
+fn a_name_defined_twice_is_an_error() {
+    let ret = |v: i64| {
+        let mut fb = Function::builder("f", Signature::new(Vec::new(), Type::I64));
+        let c = fb.iconst(Type::I64, v);
+        fb.ret(c);
+        fb.build()
+    };
+    let mut jit = JitModule::new();
+    jit.define_function(ret(1));
+    jit.define_function(ret(2));
+    assert!(jit.finalize().is_err());
+    let mut jit = JitModule::new();
+    jit.define_function(ret(1));
+    jit.define_data("f", &[0; 8], 8);
+    assert!(jit.finalize().is_err());
+}

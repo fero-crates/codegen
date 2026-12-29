@@ -196,6 +196,12 @@ impl Type {
 }
 
 /// Function signature (parameter types and return type).
+///
+/// The integer types have no sign. Where a function is called through the C ABI
+/// (`call_extern`, `call_indirect`, and C code that calls a built function), an `I8` or
+/// `I16` is passed zero-extended: right for `unsigned char`, `unsigned short` and `bool`.
+/// For a C `signed char` or `short`, declare the parameter or result as [`Type::I32`] and
+/// extend the value with [`FunctionBuilder::sext`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
     /// Parameter types in declaration order.
@@ -334,6 +340,9 @@ impl Function {
 ///
 /// The builder starts positioned at the entry block (`BlockId(0)`), with
 /// parameter values pre-bound (`param(0)`, `param(1)`, ...).
+///
+/// Both operands of a binary operation must be of one type, and the value returned of the
+/// signature's: this is not checked.
 ///
 /// # Panics
 ///
@@ -611,18 +620,20 @@ impl FunctionBuilder {
     }
 
     /// Shift left (`a << b`).
+    ///
+    /// The count `b` is taken modulo the width of `a`'s type, as in all shifts.
     pub fn shl(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = self.val_types[a.0];
         self.push_inst(ty, InstKind::Binary(crate::ssa::OP_SHL, a, b, 0))
     }
 
-    /// Logical (unsigned) shift right (`a >> b`).
+    /// Logical (unsigned) shift right (`a >> b`), the count modulo the width of `a`'s type.
     pub fn ushr(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = self.val_types[a.0];
         self.push_inst(ty, InstKind::Binary(crate::ssa::OP_SHR, a, b, 0))
     }
 
-    /// Arithmetic (signed) shift right (`a >> b`).
+    /// Arithmetic (signed) shift right (`a >> b`), the count modulo the width of `a`'s type.
     pub fn sshr(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = self.val_types[a.0];
         self.push_inst(ty, InstKind::Binary(crate::ssa::OP_SHR, a, b, 2))
@@ -947,7 +958,8 @@ impl FunctionBuilder {
     }
 
     /// Consumes the builder and returns the completed [`Function`].
-    pub fn build(self) -> Function {
+    pub fn build(mut self) -> Function {
+        self.free_entry_block();
         Function {
             name: self.name,
             sig: self.sig,
@@ -956,6 +968,52 @@ impl FunctionBuilder {
             blocks: self.blocks,
             val_types: self.val_types,
             optimize: self.optimize,
+        }
+    }
+
+    /// If a branch goes back to the entry block, all but the parameters moves
+    /// to a block of its own: the entry of the SSA form has no predecessors.
+    fn free_entry_block(&mut self) {
+        let entry = BlockId(0);
+        let to_entry = self.blocks.iter().any(|b| match &b.term {
+            Term::Jump(t) => *t == entry,
+            Term::BrIf(_, t, e) => *t == entry || *e == entry,
+            _ => false,
+        });
+        if !to_entry {
+            return;
+        }
+        let body = self.create_block();
+        let moved = |b: BlockId| if b == entry { body } else { b };
+        let insts = std::mem::take(&mut self.blocks[0].insts);
+        let term = std::mem::replace(&mut self.blocks[0].term, Term::Jump(body));
+        for i in insts {
+            let at = match i.kind {
+                InstKind::Param(_) => 0,
+                _ => body.0,
+            };
+            self.blocks[at].insts.push(i);
+        }
+        self.blocks[body.0].term = term;
+        for (n, b) in self.blocks.iter_mut().enumerate() {
+            for i in b.insts.iter_mut() {
+                if let InstKind::Phi(edges) = &mut i.kind {
+                    for e in edges.iter_mut() {
+                        e.0 = moved(e.0);
+                    }
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            match &mut b.term {
+                Term::Jump(t) => *t = moved(*t),
+                Term::BrIf(_, t, e) => {
+                    *t = moved(*t);
+                    *e = moved(*e);
+                }
+                _ => {}
+            }
         }
     }
 

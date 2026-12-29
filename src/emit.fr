@@ -7,7 +7,7 @@
 //! - Stack entry (`<name>.s`)
 //! - Native C-ABI entry (`<name>`) via [`crate::mach::machine::Machine::c_callback`]
 
-use std::boxed::Box;
+use std::{boxed::Box, collections::HashSet};
 
 use crate::{
     arena::{Mut, alloc_mut},
@@ -753,6 +753,8 @@ struct Emitter<'a> {
     frame_size: i64,
     has_stack_params: bool,
     fast_ret: bool,
+    /// Why the function cannot be emitted ("" if it can).
+    err: String,
 }
 
 impl<'a> Emitter<'a> {
@@ -833,6 +835,7 @@ impl<'a> Emitter<'a> {
             frame_size: 0,
             has_stack_params,
             fast_ret,
+            err: String::new(),
         };
         em.plan_frame();
 
@@ -916,6 +919,9 @@ impl<'a> Emitter<'a> {
             if !long_br && !self.m.branches_fit() {
                 long_br = true;
                 continue;
+            }
+            if !self.err.is_empty() {
+                return Err(format!("codegen: {}: {}", self.f.name, self.err));
             }
             let code = self.m.finish();
             if !code.err.is_empty() {
@@ -1750,7 +1756,7 @@ impl<'a> Emitter<'a> {
                 self.m.trap();
             }
             _ => {
-                self.m.trap();
+                self.err = format!("cannot emit the operation {}", v.op);
             }
         }
     }
@@ -1840,6 +1846,11 @@ impl<'a> Emitter<'a> {
 
         let mut a = self.val_in(v.args[0], machine::I1);
         let mut b = self.val_in(v.args[1], machine::I2);
+        if sz > 0 && sz < 8 && (v.op == ssa::OP_SHL || v.op == ssa::OP_SHR) {
+            // (The machines shift 64 bits: they take the count modulo 64.)
+            self.m.logic_imm(machine::AND, machine::I2, b, 8 * sz - 1);
+            b = machine::I2;
+        }
         if sz < 8 && (v.op == ssa::OP_DIV || v.op == ssa::OP_REM || v.op == ssa::OP_SHR) {
             if signed {
                 self.m.sign_ext(machine::I1, a, sz);
@@ -2172,6 +2183,17 @@ pub(crate) fn build_object(
         o.align[sec] = o.align[sec].max(al.trailing_zeros());
         let _ = o.define(d.name.as_str(), sec, al, true);
         o.append(sec, d.bytes.as_slice());
+    }
+
+    let mut names: HashSet<&str> = HashSet::new();
+    for n in data
+        .iter()
+        .map(|d| d.name.as_str())
+        .chain(funcs.iter().map(|f| f.name.as_str()))
+    {
+        if !names.insert(n) {
+            return Err(format!("codegen: `{}` is defined twice", n));
+        }
     }
 
     // Compile and append each function.
