@@ -26,6 +26,8 @@ fn align_page(n: usize) -> Result<usize, String> {
 
 #[cfg(target_os = "macos")]
 mod os {
+    use std::cell::Cell;
+
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const PROT_EXEC: i32 = 4;
@@ -74,16 +76,35 @@ mod os {
         Ok(p)
     }
 
-    pub(super) fn make_writable(_ptr: *mut u8, _cap: usize) -> Result<(), String> {
+    // Whether this thread may write to its MAP_JIT memory (instead of running
+    // it): one switch for all buffers, which the system has no way to ask for.
+    #[thread_local]
+    static WRITING: Cell<bool> = Cell::new(false);
+
+    fn set_writing(on: bool) {
+        WRITING.with(|w| w.set(on));
         unsafe {
-            pthread_jit_write_protect_np(0);
+            pthread_jit_write_protect_np(if on { 0 } else { 1 });
         }
+    }
+
+    /// Runs `write` with the memory writable for this thread, whatever other
+    /// buffers and threads did since make_writable.
+    pub(super) fn while_writable(write: impl FnOnce()) {
+        let before = WRITING.with(|w| w.get());
+        set_writing(true);
+        write();
+        set_writing(before);
+    }
+
+    pub(super) fn make_writable(_ptr: *mut u8, _cap: usize) -> Result<(), String> {
+        set_writing(true);
         Ok(())
     }
 
     pub(super) fn make_executable(ptr: *mut u8, cap: usize) -> Result<(), String> {
+        set_writing(false);
         unsafe {
-            pthread_jit_write_protect_np(1);
             sys_icache_invalidate(ptr, cap);
         }
         Ok(())
@@ -161,6 +182,10 @@ mod os {
         Ok(p)
     }
 
+    pub(super) fn while_writable(write: impl FnOnce()) {
+        write();
+    }
+
     pub(super) fn make_writable(ptr: *mut u8, cap: usize) -> Result<(), String> {
         let rc = unsafe { mprotect(ptr, cap, PROT_READ | PROT_WRITE) };
         if rc != 0 {
@@ -218,6 +243,10 @@ mod os {
         Ok(p)
     }
 
+    pub(super) fn while_writable(write: impl FnOnce()) {
+        write();
+    }
+
     pub(super) fn make_writable(ptr: *mut u8, cap: usize) -> Result<(), String> {
         let mut old: u32 = 0;
         let ok = unsafe { VirtualProtect(ptr, cap, PAGE_READWRITE, &mut old) };
@@ -256,6 +285,10 @@ mod os {
 
     pub(super) fn alloc_rw(_cap: usize, _hint: usize) -> Result<*mut u8, String> {
         Err("jit: writable mmap is not supported on this platform".to_string())
+    }
+
+    pub(super) fn while_writable(write: impl FnOnce()) {
+        write();
     }
 
     pub(super) fn make_writable(_ptr: *mut u8, _cap: usize) -> Result<(), String> {
@@ -343,14 +376,15 @@ impl ExecBuffer {
             Some(end) if end <= self.cap => {}
             _ => return Err("jit: write exceeds ExecBuffer capacity".to_string()),
         }
-        unsafe {
+        let copy = || unsafe {
             let dst = self.ptr.add(off);
             let mut i = 0usize;
             while i < bytes.len() {
                 *dst.add(i) = bytes[i];
                 i += 1;
             }
-        }
+        };
+        os::while_writable(copy);
         Ok(())
     }
 
@@ -459,5 +493,22 @@ mod tests {
         buf.make_executable().unwrap();
         assert!(!buf.is_writable());
         assert!(buf.write_bytes(0, &[0x90]).is_err());
+    }
+
+    // On macOS arm64 the switch between writing and running is the thread's,
+    // not the buffer's.
+    #[test]
+    fn two_buffers_at_once() {
+        let (Ok(mut a), Ok(mut b)) = (ExecBuffer::allocate(64), ExecBuffer::allocate(64)) else {
+            return;
+        };
+        a.make_writable().unwrap();
+        b.make_writable().unwrap();
+        b.make_executable().unwrap();
+        a.write_bytes(0, &[1, 2]).unwrap();
+        assert!(b.write_bytes(0, &[1]).is_err());
+        a.make_executable().unwrap();
+        let got = unsafe { std::slice::from_raw_parts(a.addr() as *const u8, 2) };
+        assert_eq!(got, [1u8, 2]);
     }
 }
