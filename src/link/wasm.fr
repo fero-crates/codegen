@@ -645,8 +645,31 @@ impl<'a> Wasm<'a> {
     // consecutive zero bytes into separate active segments (WebAssembly linear
     // memory starts zero-initialized, so zero runs need no file bytes).
     fn data(&self, out: &mut Vec<u8>) {
-        const MIN_ZERO_GAP: usize = 16;
-        let mut segs: Vec<(u64, usize, usize, usize)> = Vec::new();
+        // (No engine takes more: the limit of the JavaScript API.)
+        const MAX_SEGMENTS: usize = 100_000;
+        let mut gap = 16;
+        let mut segs = self.data_segments(gap);
+        while segs.len() > MAX_SEGMENTS {
+            gap *= 2;
+            segs = self.data_segments(gap);
+        }
+        let mut b: Vec<u8> = Vec::new();
+        uleb(&mut b, segs.len() as u64);
+        for (addr, sec, start, end) in segs.iter() {
+            b.push(0x00);
+            b.push(0x41);
+            sleb(&mut b, *addr as i64);
+            b.push(0x0b);
+            uleb(&mut b, (*end - *start) as u64);
+            b.extend_from_slice(&self.sects[*sec][*start..*end]);
+        }
+        section(out, 11, &b);
+    }
+
+    // What is not zero of the data, without runs of `gap` zero bytes: the
+    // address, the section, and the range in it.
+    fn data_segments(&self, gap: usize) -> Vec<(u64, usize, usize, usize)> {
+        let mut segs = Vec::new();
         let mut s = 0;
         while s < obj::NUM_SECTIONS {
             if s == obj::TEXT {
@@ -675,7 +698,7 @@ impl<'a> Wasm<'a> {
                         while i < len && d[i] == 0 {
                             i += 1;
                         }
-                        if i - z0 >= MIN_ZERO_GAP || i >= len {
+                        if i - z0 >= gap || i >= len {
                             break;
                         }
                     }
@@ -684,17 +707,7 @@ impl<'a> Wasm<'a> {
             }
             s += 1;
         }
-        let mut b: Vec<u8> = Vec::new();
-        uleb(&mut b, segs.len() as u64);
-        for (addr, sec, start, end) in segs.iter() {
-            b.push(0x00);
-            b.push(0x41);
-            sleb(&mut b, *addr as i64);
-            b.push(0x0b);
-            uleb(&mut b, (*end - *start) as u64);
-            b.extend_from_slice(&self.sects[*sec][*start..*end]);
-        }
-        section(out, 11, &b);
+        segs
     }
 
     // The name section: the functions' names (for the browsers' stack
@@ -944,6 +957,24 @@ mod tests {
                 !wasm.windows(32).any(|w| w.iter().all(|b| *b == 0)),
                 "expected zero run in data section to be split"
             );
+        });
+    }
+
+    // Engines refuse a module with more than 100,000 data segments.
+    #[test]
+    fn link_joins_segments_beyond_the_limit() {
+        crate::arena::scope(|| {
+            let mut o = obj::new_object("wasm32");
+            o.define("rows", obj::RO_DATA, 1, false);
+            for _ in 0..100_010 {
+                o.sects[obj::RO_DATA].push(1);
+                o.zeros(obj::RO_DATA, 23);
+            }
+            o.define("main", obj::TEXT, 1, true);
+            o.sects[obj::TEXT].extend_from_slice(&[4, 0, 0x41, 0, 0x0b]);
+            let wasm = link(o.r()).unwrap();
+            // The data section (the id, its size, the count) with one segment.
+            assert!(wasm.len() > 100_000 * 24);
         });
     }
 }
