@@ -118,7 +118,7 @@ fn mem(s: &str) -> Option<Mem> {
     if !t.starts_with('[') || !t.ends_with(']') {
         return None;
     }
-    let inner = t[1..t.len() - 1].replace(" ", "");
+    let inner = t[1..t.len() - 1].replace(' ', "");
     let mut m = Mem {
         base: -1,
         index: -1,

@@ -840,7 +840,7 @@ fn alloc_result(
                     || v.op == OP_FDIV));
         let can_reuse_0 = (v.op == OP_COPY || v.op == OP_RETYPE || v.op == OP_ZEXT || first)
             && !call
-            && v.args.len() >= 1;
+            && !v.args.is_empty();
         let can_reuse_1 = commutes && !call && v.args.len() >= 2;
         // First try backedge phi-coalescing: if this value feeds a loop-header
         // phi whose register is already allocated and currently free (or held
